@@ -14,7 +14,7 @@
 
 ## 在 Agent 里使用
 
-让支持 Agent Skills 的客户端加载本目录，从 [SKILL.md](SKILL.md) 开始。可直接发送：
+可直接发送：
 
 > 用 sticker-pack-skill 做一套上班族用的水獭动态表情，按微信表情专辑打包。
 
