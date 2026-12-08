@@ -3,10 +3,14 @@
 import argparse
 from collections import deque
 import csv
+from html import escape
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
@@ -17,6 +21,13 @@ THUMB_SIZE = (120, 120)
 TRANSPARENT_INDEX = 255
 DEFAULT_DURATIONS = (240, 140, 240, 140)
 RESAMPLE = Image.Resampling.LANCZOS
+ALBUM_ASSETS = {
+    "cover": ("cover-240.png", (240, 240), "contain", "PNG", 500000),
+    "banner": ("banner-750x400.jpg", (750, 400), "cover", "JPEG", 500000),
+    "icon": ("icon-50.png", (50, 50), "contain", "PNG", 100000),
+    "appreciation_prompt": ("appreciation-prompt-750x560.jpg", (750, 560), "cover", "JPEG", 500000),
+    "appreciation_thanks": ("appreciation-thanks-750x750.jpg", (750, 750), "cover", "JPEG", 500000),
+}
 
 
 def source_images(path, extensions):
@@ -78,6 +89,27 @@ def write_still(image, destination, fmt, limit=None):
     data = output.getvalue()
     check_limit(data, destination.name, limit)
     destination.write_bytes(data)
+
+
+def remove_controlled_background(image, color):
+    """Remove only the flat key color regions connected to the image perimeter."""
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise ValueError("background must be a color in #RRGGBB form.")
+    if image.getchannel("A").getextrema()[0] < 128:
+        return image
+    color_image = Image.new("RGB", image.size, color)
+    red, green, blue = ImageChops.difference(image.convert("RGB"), color_image).split()
+    difference = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    matches = difference.point(lambda value: 255 if value <= 28 else 0)
+    bordered = Image.new("L", (image.width + 2, image.height + 2), 255)
+    bordered.paste(matches, (1, 1))
+    ImageDraw.floodfill(bordered, (0, 0), 128)
+    outside = bordered.crop((1, 1, image.width + 1, image.height + 1))
+    alpha = outside.point(lambda value: 0 if value == 128 else 255)
+    if alpha.getextrema() != (0, 255):
+        raise ValueError("Could not isolate a subject on that flat background. Check the color or regenerate.")
+    image.putalpha(alpha)
+    return image
 
 
 def clean_alpha(image):
@@ -310,6 +342,245 @@ def export_resized(args, stage):
     return len(files)
 
 
+def project_image(root, source):
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("Expected a local image path relative to the manifest.")
+    candidate = Path(source)
+    if candidate.is_absolute() or candidate.drive:
+        raise ValueError(f"Use a relative image path: {source}")
+    path = (root / candidate).resolve()
+    if not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() not in IMAGE_EXTENSIONS:
+        raise ValueError(f"Image missing, unsupported, or outside the manifest directory: {source}")
+    return load_still(path)
+
+
+def load_art(root, source, background=None):
+    image = project_image(root, source)
+    return remove_controlled_background(image, background) if background is not None else image
+
+
+def expect_fields(value, allowed, label):
+    if not isinstance(value, dict) or set(value) - set(allowed):
+        raise ValueError(f"Invalid or unknown fields in {label}. Allowed: {', '.join(allowed)}.")
+
+
+def text_field(value, label, *, optional=False):
+    if not isinstance(value, str) or any(char in value for char in "\t\r\n"):
+        raise ValueError(f"{label} must be a single line of text.")
+    value = value.strip()
+    if not optional and not value:
+        raise ValueError(f"{label} is required.")
+    return value
+
+
+def caption_font(explicit):
+    if explicit:
+        if not explicit.is_file():
+            raise ValueError(f"Font file does not exist: {explicit}")
+        return explicit
+    candidates = (
+        Path("C:/Windows/Fonts/msyhbd.ttc"),
+        Path("/System/Library/Fonts/PingFang.ttc"),
+        Path("/System/Library/Fonts/LanguageSupport/PingFang.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise ValueError("No known CJK font found. Use --font with a local font that supports the captions.")
+
+
+def individual_poses(root, paths, background):
+    if not isinstance(paths, list) or len(paths) != 4:
+        raise ValueError("frames must contain four image paths in A, B, C, D order.")
+    poses = [clean_alpha(load_art(root, path, background)) for path in paths]
+    if len({pose.size for pose in poses}) != 1 or any(p.width != p.height for p in poses):
+        raise ValueError("Independent frames must all be square and have the same pixel dimensions.")
+    for pose in poses:
+        box = pose.getchannel("A").point(lambda value: 255 if value >= 128 else 0).getbbox()
+        if not box or min(box[0], box[1], pose.width - box[2], pose.height - box[3]) <= 0:
+            raise ValueError("A frame is empty or touches the canvas edge. Check its alpha and margins.")
+    return poses
+
+
+def bundle_sticker(entry, number, mode, root, upload, font, limits):
+    expect_fields(entry, ("meaning", "source", "frames", "caption", "duration_ms", "background"), f"sticker {number}")
+    meaning = text_field(entry.get("meaning"), "meaning")
+    caption = text_field(entry.get("caption", ""), "caption", optional=True)
+    background = entry.get("background")
+    use_frames = "frames" in entry
+    if use_frames == ("source" in entry) or (use_frames and mode == "static"):
+        raise ValueError("Use either source, or four frames for an animated sticker.")
+
+    if mode == "animated":
+        durations = entry.get("duration_ms", list(DEFAULT_DURATIONS))
+        if (not isinstance(durations, list) or len(durations) != 4
+                or any(type(ms) != int or ms < 80 or ms > 60000 or ms % 10 for ms in durations)):
+            raise ValueError("duration_ms must contain four integers from 80 to 60000 in 10 ms increments.")
+        if use_frames:
+            poses = individual_poses(root, entry["frames"], background)
+        else:
+            poses = sprite_poses(load_art(root, entry["source"], background))
+        frames = compose_frames(poses, caption, font)
+        representative = frames[1]
+        main = upload / "main-240" / f"{number:02d}.gif"
+        data = encode_gif(frames, durations)
+        check_limit(data, main.name, limits.get("main", 500000))
+        main.write_bytes(data)
+        cycle = sum(durations)
+    else:
+        if "duration_ms" in entry:
+            raise ValueError("duration_ms only applies to animated stickers.")
+        image = load_art(root, entry["source"], background)
+        representative = compose_frames([image], caption, font)[0] if caption else fit_image(image, MAIN_SIZE)
+        main = upload / "main-240" / f"{number:02d}.png"
+        write_still(representative, main, "PNG", limits.get("main", 500000))
+        cycle = 0
+    thumb = upload / "thumb-120" / f"{number:02d}.png"
+    write_still(representative.resize(THUMB_SIZE, RESAMPLE), thumb, "PNG", limits.get("thumb", 50000))
+    return {
+        "number": number, "meaning": meaning, "main": main.relative_to(upload).as_posix(),
+        "thumbnail": thumb.relative_to(upload).as_posix(), "cycle_ms": cycle,
+        "main_bytes": main.stat().st_size, "thumbnail_bytes": thumb.stat().st_size,
+    }
+
+
+def bundle_assets(entries, root, upload, limits):
+    expect_fields(entries, ALBUM_ASSETS, "assets")
+    if not {"cover", "banner"}.issubset(entries):
+        raise ValueError("assets.cover and assets.banner are required. The chat icon can be derived from the cover.")
+    for role, entry in entries.items():
+        expect_fields(entry, ("source", "background"), f"assets.{role}")
+    directory = upload / "album"
+    directory.mkdir()
+    cover = None
+    records = []
+    for role, (filename, size, fit, fmt, default_limit) in ALBUM_ASSETS.items():
+        entry = entries.get(role)
+        if entry is None and role != "icon":
+            continue
+        if entry is None:
+            image = cover
+        else:
+            image = load_art(root, entry.get("source"), entry.get("background"))
+        if fmt == "PNG":
+            extrema = image.getchannel("A").getextrema()
+            if extrema[0] >= 128 or extrema[1] < 128:
+                raise ValueError(f"assets.{role} must have both a visible subject and transparent background.")
+            image = image.crop(image.getchannel("A").getbbox())
+            inner = tuple(round(side * 0.92) for side in size)
+            subject = fit_image(image, inner)
+            result = Image.new("RGBA", size)
+            result.alpha_composite(subject, ((size[0] - inner[0]) // 2, (size[1] - inner[1]) // 2))
+            if role == "cover":
+                cover = result
+        else:
+            result = fit_image(image, size, fit)
+        path = directory / filename
+        write_still(result, path, fmt, limits.get(role, default_limit))
+        records.append({"role": role, "file": path.relative_to(upload).as_posix(),
+                        "size": list(size), "bytes": path.stat().st_size})
+    return records
+
+
+def write_bundle_preview(path, name, rows, image_folder="submission"):
+    cards = []
+    for row in rows:
+        url = quote(image_folder + "/" + row["main"])
+        label = escape(row["meaning"])
+        cards.append(f'<figure><img src="{url}" alt="{label}" width="240" height="240">'
+                     f'<figcaption>{row["number"]:02d} {label}</figcaption></figure>')
+    path.write_text(
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>表情包实际尺寸预览</title><style>'
+        'body{font-family:system-ui,sans-serif;margin:24px;background:#fafaf8;color:#252522}'
+        'main{display:grid;grid-template-columns:repeat(auto-fit,minmax(246px,1fr));gap:12px}'
+        'figure{margin:0;padding:4px;text-align:center}img{display:block;margin:auto;background:#fff}'
+        '#dark:checked~main img{background:#252934}figcaption{padding:8px}'
+        '</style><h1>' + escape(name) +
+        '</h1><p>240 像素预览</p><input type="checkbox" id="dark">'
+        '<label for="dark">查看深色背景</label><main>' + "".join(cards) + '</main>',
+        encoding="utf-8",
+    )
+
+
+def export_bundle(args, stage):
+    manifest = args.manifest.resolve()
+    root = manifest.parent
+    config = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    expect_fields(config, ("name", "description", "copyright", "mode", "stickers", "assets", "limits"), "manifest")
+    name = text_field(config.get("name"), "name")
+    description = text_field(config.get("description"), "description")
+    copyright_name = text_field(config.get("copyright", ""), "copyright", optional=True)
+    mode = config.get("mode")
+    if mode not in ("static", "animated"):
+        raise ValueError("mode must be static or animated.")
+    stickers = config.get("stickers")
+    min_count = 1 if args.sample else 8
+    if not isinstance(stickers, list) or not min_count <= len(stickers) <= 24:
+        raise ValueError("A complete pack needs 8–24 stickers. Use bundle --sample for a one-image proof.")
+    if args.sample:
+        stickers = stickers[:1]
+    limits = config.get("limits", {})
+    expect_fields(limits, ("main", "thumb", *ALBUM_ASSETS), "limits")
+    if any(type(v) is not int or v <= 0 for v in limits.values()):
+        raise ValueError("Byte limits must be positive integers.")
+    has_captions = any(isinstance(item, dict) and item.get("caption") for item in stickers)
+    font = caption_font(args.font) if has_captions else None
+    upload = stage / ("sample" if args.sample else "submission")
+    (upload / "main-240").mkdir(parents=True)
+    (upload / "thumb-120").mkdir()
+    rows = []
+    meanings = set()
+    for number, entry in enumerate(stickers, 1):
+        try:
+            row = bundle_sticker(entry, number, mode, root, upload, font, limits)
+            if row["meaning"] in meanings:
+                raise ValueError("Duplicate meaning.")
+            meanings.add(row["meaning"])
+            rows.append(row)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Sticker {number:02d}: {error}") from error
+    if args.sample:
+        write_bundle_preview(stage / "预览.html", name + "（样张）", rows, "sample")
+        return len(rows)
+    albums = bundle_assets(config.get("assets"), root, upload, limits)
+    with (upload / "清单.tsv").open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle, delimiter="\t")
+        writer.writerow(["编号", "含义词", "主图", "缩略图", "循环毫秒", "主图字节", "缩略图字节"])
+        for row in rows:
+            writer.writerow([row[key] for key in (
+                "number", "meaning", "main", "thumbnail", "cycle_ms", "main_bytes", "thumbnail_bytes",
+            )])
+    credit = copyright_name or "待投稿者填写实际权利归属"
+    mode_label = "动态" if mode == "animated" else "静态"
+    (upload / "投稿文案.txt").write_text(
+        f"专辑名称：{name}\n类型：{mode_label}\n介绍：{description}\n版权：{credit}\n",
+        encoding="utf-8",
+    )
+    report = {
+        "name": name, "mode": mode, "sticker_count": len(rows),
+        "main_size": list(MAIN_SIZE), "thumbnail_size": list(THUMB_SIZE),
+        "status": "local_exports_validated",
+        "animated_gif_validation": ("dimensions, distinct frames, disposal, loop, durations and margins"
+                                    if mode == "animated" else None),
+        "needs_manual_check": ["字符、角色一致性、浅深背景与动作接缝", "后台当前规格、名称及版权资料"],
+        "copyright_supplied_in_manifest": bool(copyright_name),
+        "stickers": rows, "album": albums,
+    }
+    (upload / "检查报告.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+    )
+    write_bundle_preview(stage / "预览.html", name, rows)
+    with ZipFile(stage / "微信表情投稿素材.zip", "w", compression=ZIP_DEFLATED) as archive:
+        for path in sorted(upload.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(upload).as_posix())
+    return len(rows)
+
+
 def positive_int(value):
     number = int(value)
     if number <= 0:
@@ -338,6 +609,12 @@ def main():
     resize.set_defaults(export=export_resized)
     for command in (pack, resize):
         command.add_argument("--input", type=Path, required=True)
+    bundle = subcommands.add_parser("bundle", help="assemble a full submission kit from a local image manifest")
+    bundle.add_argument("--manifest", type=Path, required=True)
+    bundle.add_argument("--font", type=Path, help="optional local caption font override")
+    bundle.add_argument("--sample", action="store_true", help="check only the first sticker and produce a preview")
+    bundle.set_defaults(export=export_bundle)
+    for command in (pack, resize, bundle):
         command.add_argument("--output", type=Path, required=True, help="a new output directory")
     args = parser.parse_args()
     if args.command == "resize" and args.require_alpha and args.format != "png":

@@ -1,55 +1,76 @@
 # 微信表情包生成 Skill
 
-这套流程把原创角色做成微信表情专辑，提供生图提示词、投稿尺寸记录和本地批处理脚本。Codex 可从 [SKILL.md](SKILL.md) 开始。也可以独立运行脚本，只需 Python 3.10+ 和 Pillow 10+。
+给一句描述或一张原创角色参考图，让 Agent 生成整套微信表情素材。按照案例规格，整包命令会交付按上传栏位整理的 ZIP、投稿文案、表情含义词清单和检查报告。
 
-```powershell
-python -m pip install 'Pillow>=10'
+## 在 Agent 里使用
+
+让支持 Agent Skills 的客户端加载本目录，从 [SKILL.md](SKILL.md) 开始。可直接发送：
+
+> 用 sticker-pack-skill 做一套上班族用的水獭动态表情，按微信表情专辑打包。
+
+也可以附一张原创角色图，只说：
+
+> 用这张图做一套微信表情包。
+
+未指定时默认做 8 张静态表情。Agent 会从图片或描述中整理角色设定和含义词，先做代表样张，再补齐整套。完整自动协作需要客户端能调用生图工具、获取图片文件，并运行 Python。只会生图时，可按 [提示词](references/prompts.md) 生成和下载图片，再用下面的一条命令在本地打包。
+
+## 一条命令打包
+
+需要 Python 3.10+ 和 Pillow 10+。在本目录运行 `python -m pip install "Pillow>=10"` 安装依赖。把生成的图片保存到自己的工作目录，按下例创建 `pack.json`。图片路径须相对于清单所在目录。用新的输出目录运行：
+
+```sh
+python scripts/batch_resize.py bundle --manifest ./work/pack.json --output ./out/pack-v1
 ```
 
-## 快速使用
+输出 `微信表情投稿素材.zip`、`预览.html` 和可直接查看的 `submission/`。ZIP 内有主图、缩略图、封面、横幅、图标、投稿文案、含义词清单及检查报告。预览用于检查小字和角色在 240 像素下的表现。实际提交时解压，按平台栏位选文件，并核对 [尺寸及提交前检查](references/sizes.md)。
 
-以下命令在本目录运行。`./inputs/` 代表使用者自备的素材，输出目录须为新目录。动态输入是透明方形 PNG 四格图，静态输入是一张表情对应一张单帧图片。整套输入用 `01_收到.png`、`02_好的.png` 等双位编号命名，便于按文件顺序提交。
+本版已用合成素材验证静态和动态整包，并用一张真实 ImageGen 四格图验证动态样张。其他生图服务可按素材格式接入，尚无逐家实测结果。
 
-```powershell
-# 先导出一张动态样张
-python scripts/batch_resize.py pack --mode animated --sample --input ./inputs/01_收到.png --output ./out/sample-v1
+## 清单示例
 
-# 导出整套动态主图、缩略图和含义词清单
-python scripts/batch_resize.py pack --mode animated --input ./inputs/sheets --output ./out/animated-v1
-
-# 静态版从单张原图制作，继续选用独立输出目录
-python scripts/batch_resize.py pack --mode static --input ./inputs/stills --output ./out/static-v1
-
-# 专辑配套分别输出，避免同名覆盖
-python scripts/batch_resize.py resize --input ./inputs/cover.png --output ./out/cover-v1 --width 240 --height 240 --format png --require-alpha --max-bytes 500000
-python scripts/batch_resize.py resize --input ./out/cover-v1/cover.png --output ./out/icon-v1 --width 50 --height 50 --format png --require-alpha --max-bytes 100000
-python scripts/batch_resize.py resize --input ./inputs/banner.png --output ./out/banner-v1 --width 750 --height 400 --format jpg --fit cover --max-bytes 500000
-```
-
-`pack` 输出 `main-240/`、`thumb-120/` 和 `清单.tsv`。整套支持 8～24 张。`--sample` 允许先跑一张。PNG 无法按限制写出时，脚本会报实际字节数。`resize` 的 JPG 输出会逐步降低质量来尝试达标，透明区填白。`contain` 保留完整构图，`cover` 从中心裁切，配套图片导出后再看一遍构图。尺寸依据和检查方式见 [sizes.md](references/sizes.md)。
-
-## 加固定文字或单独调节动作时间
-
-准备一份 JSON，键为输入目录里的准确文件名。下面是单张样张的清单，也可给整套中的部分图片指定配置。
+以下都是示例文件名，请用你自己的输出图替换。角色图已经排好字或想做无字表情时，省略 `caption`。没有指定版权归属时，投稿文案会留出由投稿者填写的位置。
 
 ```json
 {
-  "01_收到.png": {
-    "meaning": "收到",
-    "caption": "收到",
-    "duration_ms": [240, 140, 240, 140]
+  "name": "水獭打工记",
+  "description": "一只挂着蓝色工牌的小水獭，陪你从早安聊到下班。",
+  "mode": "static",
+  "stickers": [
+    {"meaning": "收到", "caption": "收到", "source": "stills/01.png"},
+    {"meaning": "好的", "caption": "好的", "source": "stills/02.png"},
+    {"meaning": "在忙", "caption": "在忙", "source": "stills/03.png"},
+    {"meaning": "别催", "caption": "别催", "source": "stills/04.png"},
+    {"meaning": "加油", "caption": "加油", "source": "stills/05.png"},
+    {"meaning": "抱抱", "caption": "抱抱", "source": "stills/06.png"},
+    {"meaning": "早安", "caption": "早安", "source": "stills/07.png"},
+    {"meaning": "下班啦", "caption": "下班啦", "source": "stills/08.png"}
+  ],
+  "assets": {
+    "cover": {"source": "art/cover.png"},
+    "banner": {"source": "art/banner.jpg"}
   }
 }
 ```
 
-运行时附加 `--manifest ./inputs/manifest.json --font <支持所用文字的本地字体文件>`。`meaning` 写入清单，`caption` 固定在主图顶部。没有写 `caption` 时保留源图文字。`duration_ms` 仅用于动态版，按左上、右上、左下、右下的顺序给出四帧毫秒数，可省略以沿用例中的默认节奏。想生成新画面时可用 [prompts.md](references/prompts.md)。
+- 动态版把 `mode` 改为 `animated`。每项的 `source` 指向一张正方形 2×2 动作图，或用 `"frames": ["01-a.png", "01-b.png", "01-c.png", "01-d.png"]` 代替 `source`，按左上、右上、左下、右下的姿势顺序写入四张同尺寸方形图。可选 `"duration_ms": [240, 140, 240, 140]`，四帧时长为 80 毫秒以上的 10 毫秒整数倍。
+- 有真实透明通道的图直接使用。纯色底时，可在该表情或封面条目中添加 `"background": "#FF00FF"`，颜色必须跟实际出图一致。去底只处理边缘连通的指定颜色，完成后查看角色边缘。封面必须保留透明背景，横幅可以是完整场景。
+- 如果找不到可用的中文字体，打包时加 `--font <本地中文字体文件>`。可选填 `copyright`、独立 `assets.icon`，或按需填 `assets.appreciation_prompt` 与 `assets.appreciation_thanks`。图标省略时由封面派生。
+- `"limits": {"main": 500000, "thumb": 50000}` 可修改字节限制。也可用封面、横幅等条目名作为键。规格以投稿者看到的当前后台为准。
 
-## 已上架的制作案例
+## 先验证一张或只处理现成素材
 
-《蒜了小宝动起来》使用投稿素材 v1，后台截图显示于 2026-11-18 上架，专辑包含 16 张动态表情。截图显示定价 10 微信豆且接受赞赏。价格和设置为本次案例记录，不能用来推算收入。
+先跑 `bundle --sample --manifest ./work/pack.json --output ./out/sample-v1` 即可导出清单中的第一个表情并预览。样张模式只需要首张表情，专辑封面和横幅可稍后生成。
 
-制作时先用「加油」试做一张，核对 240 像素下四个动作的区别，再分批做其他含义。批处理将独立文字叠进四帧，导出后逐帧重新解码。首次检查透明区域时出现 `ModuleNotFoundError: No module named 'scipy'`，改用连通区域检查和 Pillow 后完成导出。赞赏致谢图的 PNG 超出本地体积目标，用相同尺寸的高质量 JPG 重新导出。
+原有 `pack` 和 `resize` 命令可独立使用。给 `pack` 加字时，使用 `--manifest`、`--font` 和按文件名索引的清单，例如 `{"01.png":{"meaning":"收到","caption":"收到"}}`。整包的 `pack.json` 只用于 `bundle`。
 
-案例素材占位为 `[你的原创角色参考图]`、`[你的 2×2 动作关键帧图]`、`[你的专辑配套图]`。模板默认记录为 **收入 0、发送量 0、播放量 0**，状态均为 **未采集**。使用真实后台数据时，同时写明来源和统计区间。
+```sh
+python scripts/batch_resize.py pack --mode animated --sample --input ./work/sheet.png --output ./out/sample-v1
+python scripts/batch_resize.py pack --mode static --input ./work/stills --output ./out/stills-v1
+python scripts/batch_resize.py resize --input ./work/art/banner.jpg --output ./out/banner-v1 --width 750 --height 400 --format jpg --fit cover --max-bytes 500000
+```
 
-本目录的脚本和文档采用 [MIT 许可证](LICENSE)。
+## 已上架案例
+
+《蒜了小宝动起来》使用原投稿素材 v1，于 2026-11-18 上架。原流程从一张“加油”样张开始，用四个关键帧和固定文字完成 240×240 循环 GIF，再补齐 16 张。早期环境缺少 SciPy，后来改用连通区域检查；赞赏致谢图的 PNG 超出当时的导出目标，换成同尺寸 JPG。该案例记录的是原稿上架，升级版的 ZIP 仍需按实际后台核对后手动提交。
+
+示例素材用 `[你的原创角色参考图]`、`[你的动作图]` 占位。数据示例中的收入、发送量和播放量默认填 0，状态为“未采集”。脚本和文档采用 [MIT 许可证](LICENSE)。
