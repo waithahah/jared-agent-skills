@@ -4,30 +4,13 @@
 
 ## 安装
 
-### Codex
-
-在 Codex 聊天或 CLI 中发送下面这句：
+在可生图智能体中输入：
 
 ```text
-$skill-installer 安装 https://github.com/waithahah/jared-agent-skills/tree/main/sticker-pack-skill
+帮我安装这个技能：https://github.com/waithahah/jared-agent-skills/tree/main/sticker-pack-skill
 ```
 
-安装完成后，在输入框输入 `$` 查找 `sticker-pack-skill`。如果没有显示，重启 Codex 后再查找。也可以按下面的目录表手动安装。 [Codex 官方安装说明](https://learn.chatgpt.com/docs/build-skills#install-curated-skills-for-local-use)
-
-### 手动安装
-
-从 [GitHub 下载 ZIP](https://github.com/waithahah/jared-agent-skills/archive/refs/heads/main.zip) 后解压，把其中的 `sticker-pack-skill/` 整个目录复制到所用客户端的 Skills 目录。安装结果应为 `.../skills/sticker-pack-skill/SKILL.md`，同层保留 `scripts/` 和 `references/`。
-
-| 客户端 | 仅当前项目 | 当前用户所有项目 | 如何调用 |
-| --- | --- | --- | --- |
-| Codex | 项目根目录下的 `.agents/skills/` | 用户主目录下的 `.agents/skills/` | `$sticker-pack-skill` |
-| Claude Code | 项目根目录下的 `.claude/skills/` | 用户主目录下的 `.claude/skills/` | `/sticker-pack-skill` |
-
-其他支持 Agent Skills 的客户端按自己的说明导入整个目录。生图和本地打包分别使用客户端可用的工具。 [Codex 的 Skills 路径](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills) · [Claude Code 的 Skills 路径](https://code.claude.com/docs/en/skills#choose-where-skills-load)
-
-### 只运行本地脚本
-
-如果你用的生成工具没有 Skills 安装入口，解压后直接进入 `sticker-pack-skill/`，用生成工具产出图片，再按下方「一条命令打包」安装 Pillow 并运行脚本。
+> 例如 Codex 或者其他可生图的智能体工具
 
 ## 在 Agent 里使用
 
