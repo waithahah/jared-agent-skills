@@ -78,10 +78,11 @@ python3 "<skill-dir>/scripts/redpacket_tool.py" verify cover-video "<动态封�
 python3 "<skill-dir>/scripts/redpacket_tool.py" verify story-video "<封面故事.mp4>"
 ```
 
-**交付清单**：
-- 交付原图、合规上传文件、模拟预览看板的完整本地路径、像素尺寸与文件字节大小。
-- 对照 [审核与上传前自检清单](references/review-checklist.md) 提醒用户需要准备的权利证明（肖像/商标/版权）及平台注意事项。
-- 默认不代为上传、不操作账号、不承诺审核 100% 通过。
+- **交付清单**：
+  - 交付原图、合规上传文件、模拟预览看板的完整本地路径、像素尺寸与文件字节大小。
+  - 若制作了**封面故事**，顺手提供 2–3 条 **≤40 字**、无广告/无诱导关注/无联系方式的合规故事描述文案，方便用户直接填入平台。
+  - 对照 [审核与上传前自检清单](references/review-checklist.md) 提醒用户需要准备的权利证明（肖像/商标/版权）及平台注意事项。
+  - 默认不代为上传、不操作账号、不承诺审核 100% 通过。
 
 ---
 
@@ -94,7 +95,7 @@ python3 "<skill-dir>/scripts/redpacket_tool.py" verify story-video "<封面故�
 | 气泡背景图 | （随封面） | PSD 创作区 720×264 px | 平台默认取封面图裁切 | 随封面素材 | 小尺寸需保持主形象清晰 |
 | 气泡挂件 | `bubble-pendant` | 480×384 px | 透明 PNG，≤300KB | 仅静态 | 中部 `(0,96)–(480,312)` 严禁有任何像素 |
 | 红包详情页 | `detail` | 957×1278 px | PNG/JPG/JPEG，≤500KB | MP4 (≤20MB) 或 PNG 序列帧 ZIP (≤50MB) | 展开前向上偏移 321px；底部腰封遮挡 |
-| 封面故事 | `story` | 750×1250 px | PNG/JPG/JPEG，≤300KB | 仅 MP4 (≤10MB，≤15s，≤1600kbit/s) | 展开前向上偏移 260px |
+| 封面故事 | `story` | 750×1250 px | PNG/JPG/JPEG，≤300KB；故事描述 ≤40 字 | 仅 MP4 (≤10MB，≤15s，≤1600kbit/s) | 展开前向上偏移 260px |
 
 ## 本地依赖与环境说明
 
