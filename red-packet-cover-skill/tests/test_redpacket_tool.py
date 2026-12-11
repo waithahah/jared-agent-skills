@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Unit tests for redpacket_tool.py."""
+
+import io
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from PIL import Image
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import redpacket_tool as tool
+
+
+class RedPacketToolTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _create_artwork(self, name: str, size: tuple[int, int] = (1200, 1600), color=(210, 48, 42, 255)) -> Path:
+        path = self.tmp / name
+        img = Image.new("RGBA", size, color)
+        if path.suffix.lower() in (".jpg", ".jpeg"):
+            img = img.convert("RGB")
+        img.save(path)
+        return path
+
+    def test_export_cover_jpeg_and_auto_verify(self) -> None:
+        src = self._create_artwork("raw.png", size=(1200, 1800))
+        out = self.tmp / "cover.jpg"
+        code = tool.main(["export", "cover", str(src), str(out), "--anchor", "top"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.is_file())
+        self.assertLessEqual(out.stat().st_size, 500_000)
+        with Image.open(out) as exported:
+            self.assertEqual(exported.size, (957, 1278))
+            self.assertEqual(exported.format, "JPEG")
+
+    def test_export_story_and_detail(self) -> None:
+        src = self._create_artwork("story_raw.png", size=(1000, 1600))
+        story_out = self.tmp / "story.jpg"
+        self.assertEqual(tool.main(["export", "story", str(src), str(story_out)]), 0)
+        with Image.open(story_out) as img:
+            self.assertEqual(img.size, (750, 1250))
+        self.assertLessEqual(story_out.stat().st_size, 300_000)
+
+    def test_bubble_pendant_forbidden_region_detection_and_clean(self) -> None:
+        # Artwork with pixels across entire 480x384 canvas (violates middle forbidden strip)
+        src = self.tmp / "pendant_bad.png"
+        img = Image.new("RGBA", (480, 384), (0, 0, 0, 0))
+        for x in range(100, 200):
+            for y in range(20, 150):
+                img.putpixel((x, y), (255, 200, 0, 255))
+        img.save(src)
+
+        # Direct verify should fail
+        self.assertEqual(tool.main(["verify", "bubble-pendant", str(src)]), 1)
+
+        # Export with --clean-forbidden should fix and pass
+        fixed = self.tmp / "pendant_fixed.png"
+        self.assertEqual(
+            tool.main(["export", "bubble-pendant", str(src), str(fixed), "--clean-forbidden"]),
+            0,
+        )
+        self.assertEqual(tool.main(["verify", "bubble-pendant", str(fixed)]), 0)
+
+    def test_cover_pendant_requires_transparency(self) -> None:
+        opaque = self._create_artwork("opaque.png", size=(1053, 1746), color=(255, 0, 0, 255))
+        self.assertEqual(tool.main(["verify", "cover-pendant", str(opaque)]), 1)
+
+        transparent = self.tmp / "good_pendant.png"
+        img = Image.new("RGBA", (1053, 1746), (0, 0, 0, 0))
+        for x in range(200, 400):
+            for y in range(200, 400):
+                img.putpixel((x, y), (255, 215, 0, 255))
+        img.save(transparent)
+        self.assertEqual(tool.main(["verify", "cover-pendant", str(transparent)]), 0)
+
+    def test_preview_and_showcase_generation(self) -> None:
+        src = self._create_artwork("art.png", size=(957, 1278))
+        preview_out = self.tmp / "preview.png"
+        showcase_out = self.tmp / "showcase.png"
+
+        self.assertEqual(
+            tool.main(["preview", str(src), str(preview_out), "--safe-zone", "--name", "测试", "--greeting", "新年快乐"]),
+            0,
+        )
+        with Image.open(preview_out) as img:
+            self.assertEqual(img.size, (957, 1278))
+
+        self.assertEqual(
+            tool.main(["showcase", str(src), str(showcase_out), "--safe-zone", "--name", "测试", "--greeting", "新年快乐"]),
+            0,
+        )
+        with Image.open(showcase_out) as img:
+            self.assertEqual(img.size, (1600, 1160))
+
+    def test_verify_sequence_zip(self) -> None:
+        valid_zip = self.tmp / "frames_ok.zip"
+        frame_bytes = io.BytesIO()
+        Image.new("RGB", (957, 1278), (180, 30, 30)).save(frame_bytes, format="PNG")
+        payload = frame_bytes.getvalue()
+        with zipfile.ZipFile(valid_zip, "w") as zf:
+            for i in range(1, 25):
+                zf.writestr(f"{i:05d}.png", payload)
+        self.assertEqual(tool.main(["verify", "cover-sequence", str(valid_zip)]), 0)
+
+        # Too few frames should fail
+        bad_zip = self.tmp / "frames_short.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            for i in range(1, 10):
+                zf.writestr(f"{i:05d}.png", payload)
+        self.assertEqual(tool.main(["verify", "cover-sequence", str(bad_zip)]), 1)
+
+    def test_same_input_and_output_rejected(self) -> None:
+        src = self._create_artwork("same.jpg", size=(957, 1278))
+        self.assertEqual(tool.main(["export", "cover", str(src), str(src)]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
