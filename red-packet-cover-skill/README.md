@@ -1,8 +1,8 @@
 # 微信红包封面制作 Skill (`red-packet-cover-skill`)
 
-一个融合 **AI 创意封面设计** 与 **2026 微信红包封面官方全套工程规范 + 自动化工具链** 的开源 Agent Skill（MIT 许可）。
+一个融合 **AI 创意封面设计**、**静/动态循环微动效生成与视频转码** 以及 **2026 微信红包封面官方全套工程规范 + 自动化工具链** 的开源 Agent Skill（MIT 许可）。
 
-从一句话灵感或照片参考图出发，一站式完成 **选风格 → 生图防遮挡 → 三合一多场景模拟预览 → 全套尺寸智能导出 → 上线前自动合规校验**。
+从一句话灵感或照片参考图出发，一站式完成 **选风格 → 生图防遮挡 → 三合一多场景模拟预览 → 静态/动态全套尺寸导出 → 上线前自动合规校验**。
 
 ---
 
@@ -40,7 +40,9 @@ python3 -m pip install -r scripts/requirements.txt
 - **📐 完整覆盖 2026 官方 6 大类素材规范**
   支持封面图（957×1278）、封面挂件（1053×1746 透明 PNG）、气泡背景（720×264）、气泡挂件（480×384 透明 PNG）、红包详情页（957×1278）、封面故事（750×1250）的静态与动态（MP4 / PNG 序列帧 ZIP）参数与精确安全区坐标（[specifications.md](references/specifications.md)）。
 - **🛠️ 一体化离线 Python 工具链（`redpacket_tool.py`）**
-  - **智能导出（`export`）**：支持自定义裁剪重心 `--anchor`（避免人物头顶被居中裁剪切掉）、自动在文件上限内寻找最高画质（JPEG 质量搜索 / PNG 透明量化）、支持气泡挂件中部禁区 `--clean-forbidden` 自动清理，且**导出后自动校验**。
+  - **静态智能导出（`export`）**：支持自定义裁剪重心 `--anchor`（避免人物头顶被居中裁剪切掉）、自动在文件上限内寻找最高画质（JPEG 质量搜索 / PNG 透明量化）、支持气泡挂件中部禁区 `--clean-forbidden` 自动清理，且**导出后自动校验**。
+  - **动态微动效合成（`animate`）**：一键把静态封面图、透明封面挂件或封面故事合成 **24fps 无缝循环 MP4 或 PNG 序列帧 ZIP**，内置 `sparkle`（星芒流光）、`snow`（柔和飘雪）、`firefly`（暖光萤火升腾）、`sway`（透明挂件轻盈微摆）、`zoom`（电影感呼吸推进）5 种无缝循环特效，支持输出 4 帧关键帧对比条。
+  - **外部视频合规转码与打包（`export-video` / `export-sequence`）**：支持把即梦、可灵、Veo 等 AI 图生视频工具生成的原始视频，一键裁切转码为符合微信 H.264 / yuv420p / 码率 / 时长规范的 MP4，或拆帧打包为 `00001.png`… 序列帧 ZIP。
   - **全自动合规质检（`verify`）**：自动检查尺寸、格式、体积、透明通道、气泡挂件 `(0,96)–(480,312)` 禁区像素、序列帧命名与帧数、MP4 编码/帧率/码率/时长。
   - **纯 MIT 轻量开源**：无大体积第三方二进制包，完全离线本地运行，不上传任何图片。
 
@@ -76,7 +78,16 @@ python3 scripts/redpacket_tool.py export cover raw_art.png upload_cover.jpg --an
 # 4. 导出气泡挂件并自动清理中部不可编辑区 (0,96)-(480,312)
 python3 scripts/redpacket_tool.py export bubble-pendant raw_pendant.png bubble_pendant.png --clean-forbidden
 
-# 5. 校验静态图、PNG 序列帧 ZIP 或 MP4 视频
+# 5. 一键生成动态封面 MP4、透明挂件序列帧 ZIP 与动态封面故事 MP4
+python3 scripts/redpacket_tool.py animate cover-video raw_art.png cover_dynamic.mp4 --effect sparkle --duration 3.0 --contact-sheet keyframes.png
+python3 scripts/redpacket_tool.py animate cover-pendant-sequence pendant.png pendant_dynamic.zip --effect sway --duration 2.5
+python3 scripts/redpacket_tool.py animate story-video story_raw.png story_dynamic.mp4 --effect firefly --duration 4.0
+
+# 6. 将外部 AI 图生视频一键转码/拆帧为合规素材
+python3 scripts/redpacket_tool.py export-video cover-video ai_video.mp4 upload_cover.mp4 --start 0 --duration 3.0
+python3 scripts/redpacket_tool.py export-sequence cover-sequence ai_video.mp4 upload_frames.zip --duration 2.5
+
+# 7. 独立校验静态图、PNG 序列帧 ZIP 或 MP4 视频
 python3 scripts/redpacket_tool.py verify cover upload_cover.jpg
 python3 scripts/redpacket_tool.py verify cover-pendant pendant.png
 python3 scripts/redpacket_tool.py verify cover-sequence frames.zip

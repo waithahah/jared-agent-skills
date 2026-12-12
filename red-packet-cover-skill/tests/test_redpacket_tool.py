@@ -2,6 +2,7 @@
 """Unit tests for redpacket_tool.py."""
 
 import io
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -121,6 +122,68 @@ class RedPacketToolTests(unittest.TestCase):
     def test_same_input_and_output_rejected(self) -> None:
         src = self._create_artwork("same.jpg", size=(957, 1278))
         self.assertEqual(tool.main(["export", "cover", str(src), str(src)]), 1)
+
+    def test_animate_pendant_sequence_and_contact_sheet(self) -> None:
+        pendant = self.tmp / "pendant.png"
+        img = Image.new("RGBA", (1053, 1746), (0, 0, 0, 0))
+        for x in range(80, 260):
+            for y in range(80, 260):
+                img.putpixel((x, y), (240, 195, 75, 255))
+        img.save(pendant)
+
+        out_zip = self.tmp / "pendant_anim.zip"
+        sheet = self.tmp / "sheet.png"
+        code = tool.main(
+            [
+                "animate",
+                "cover-pendant-sequence",
+                str(pendant),
+                str(out_zip),
+                "--effect",
+                "sway",
+                "--duration",
+                "1.0",
+                "--contact-sheet",
+                str(sheet),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(out_zip.is_file())
+        self.assertTrue(sheet.is_file())
+
+    def test_export_sequence_from_directory(self) -> None:
+        frames_dir = self.tmp / "frames"
+        frames_dir.mkdir()
+        img = Image.new("RGB", (600, 800), (190, 40, 40))
+        for i in range(1, 25):
+            img.save(frames_dir / f"frame_{i:02d}.png")
+        out_zip = self.tmp / "from_dir.zip"
+        self.assertEqual(tool.main(["export-sequence", "cover-sequence", str(frames_dir), str(out_zip)]), 0)
+
+    def test_animate_and_export_video_with_ffmpeg(self) -> None:
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        src = self._create_artwork("art_vid.png", size=(960, 1280))
+        cover_mp4 = self.tmp / "cover_anim.mp4"
+        self.assertEqual(
+            tool.main(["animate", "cover-video", str(src), str(cover_mp4), "--effect", "firefly", "--duration", "1.5"]),
+            0,
+        )
+        re_mp4 = self.tmp / "cover_reencoded.mp4"
+        self.assertEqual(
+            tool.main(["export-video", "cover-video", str(cover_mp4), str(re_mp4), "--duration", "1.2"]),
+            0,
+        )
+        seq_zip = self.tmp / "from_video.zip"
+        self.assertEqual(
+            tool.main(["export-sequence", "cover-sequence", str(cover_mp4), str(seq_zip), "--duration", "1.0"]),
+            0,
+        )
+        story_mp4 = self.tmp / "story_anim.mp4"
+        self.assertEqual(
+            tool.main(["animate", "story-video", str(src), str(story_mp4), "--effect", "snow", "--duration", "2.0"]),
+            0,
+        )
 
 
 if __name__ == "__main__":

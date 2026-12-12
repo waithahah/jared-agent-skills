@@ -7,9 +7,11 @@ import argparse
 import io
 import json
 import math
+import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from fractions import Fraction
 from pathlib import Path, PurePosixPath
@@ -38,7 +40,13 @@ SEQUENCE_SPECS = {
     "detail-sequence": ((957, 1278), 50 * MB),
 }
 
-VIDEO_KINDS = ("cover-video", "detail-video", "story-video")
+VIDEO_SPECS = {
+    "cover-video": ((960, 1280), 1.0, 3.0, 24, 2_000_000, 2_500_000, 20 * MB),
+    "detail-video": ((960, 1280), 1.0, 3.0, 24, 2_000_000, 2_500_000, 20 * MB),
+    "story-video": ((750, 1250), 1.0, 15.0, 24, 1_100_000, 1_350_000, 10 * MB),
+}
+VIDEO_KINDS = tuple(VIDEO_SPECS.keys())
+ANIMATION_EFFECTS = ("sparkle", "snow", "firefly", "sway", "zoom")
 
 BUBBLE_PENDANT_FORBIDDEN = (0, 96, 480, 312)
 COVER_PENDANT_WAIST_ZONE = (144, 1326, 909, 1626)
@@ -720,6 +728,436 @@ def verify_video(kind: str, path: Path, report: Report) -> None:
         report.check(False, "", f"Cannot inspect video: {exc}")
 
 
+def _require_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise RuntimeError("ffmpeg is required for video generation/transcoding (install FFmpeg)")
+    return exe
+
+
+def _draw_four_point_star(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    outer_r: float,
+    color: tuple[int, int, int, int],
+) -> None:
+    if outer_r < 1.2 or color[3] <= 4:
+        return
+    inner_r = outer_r * 0.24
+    pts = [
+        (cx, cy - outer_r),
+        (cx + inner_r, cy - inner_r),
+        (cx + outer_r, cy),
+        (cx + inner_r, cy + inner_r),
+        (cx, cy + outer_r),
+        (cx - inner_r, cy + inner_r),
+        (cx - outer_r, cy),
+        (cx - inner_r, cy - inner_r),
+    ]
+    draw.polygon(pts, fill=color)
+
+
+def _render_breathing_frame(base: Image.Image, phase: float, max_zoom: float = 0.018) -> Image.Image:
+    """Seamlessly zoom in and back out over phase in [0, 1)."""
+    w, h = base.size
+    zoom = 1.0 + max_zoom * (1.0 - math.cos(2.0 * math.pi * phase)) * 0.5
+    if abs(zoom - 1.0) < 1e-4:
+        return base.copy()
+    nw = int(round(w * zoom))
+    nh = int(round(h * zoom))
+    scaled = base.resize((nw, nh), Image.Resampling.BILINEAR)
+    left = (nw - w) // 2
+    top = (nh - h) // 2
+    return scaled.crop((left, top, left + w, top + h))
+
+
+def _generate_seamless_frames(
+    source_rgba: Image.Image,
+    size: tuple[int, int],
+    num_frames: int,
+    effect: str,
+    preserve_alpha: bool = False,
+    seed: int = 2027,
+) -> list[Image.Image]:
+    """Generate `num_frames` seamlessly looping RGBA/RGB frames."""
+    w, h = size
+    base = source_rgba if source_rgba.size == size else source_rgba.resize(size, Image.Resampling.LANCZOS)
+    rng = random.Random(seed)
+
+    # Pre-build deterministic particles with integer wrap speeds so frame N == frame 0 seamlessly
+    sparkles = [
+        {
+            "x": rng.uniform(0.06, 0.94) * w,
+            "y": rng.uniform(0.05, 0.78) * h,
+            "r": rng.uniform(5.0, 14.0),
+            "freq": rng.choice([1, 2]),
+            "offset": rng.uniform(0.0, 1.0),
+            "tint": rng.choice([(255, 240, 185), (255, 220, 130), (255, 250, 225)]),
+        }
+        for _ in range(28 if effect == "sparkle" else 18)
+    ]
+
+    drifters = [
+        {
+            "x": rng.uniform(0.03, 0.97) * w,
+            "y": rng.uniform(0.0, 1.0) * h,
+            "r": rng.uniform(2.5, 6.5) if effect == "snow" else rng.uniform(2.5, 5.5),
+            "sway_amp": rng.uniform(8.0, 26.0),
+            "sway_freq": rng.choice([1, 2]),
+            "v_cycles": rng.choice([1, 2]),
+            "offset": rng.uniform(0.0, 1.0),
+            "alpha": rng.randint(135, 235),
+        }
+        for _ in range(42 if effect == "snow" else 28)
+    ]
+
+    # For transparent pendants, sample anchor points near non-transparent artwork for sparkles
+    pendant_anchors: list[tuple[int, int]] = []
+    if preserve_alpha:
+        alpha_ch = base.getchannel("A")
+        bbox = alpha_ch.getbbox()
+        if bbox:
+            small = alpha_ch.resize((max(1, w // 12), max(1, h // 12)), Image.Resampling.NEAREST)
+            sw, sh = small.size
+            spx = small.load()
+            candidates = [
+                (int((x + 0.5) * w / sw), int((y + 0.5) * h / sh))
+                for y in range(sh)
+                for x in range(sw)
+                if spx[x, y] > 40
+            ]
+            if candidates:
+                pendant_anchors = [rng.choice(candidates) for _ in range(min(22, len(candidates)))]
+
+    frames: list[Image.Image] = []
+    for idx in range(num_frames):
+        phase = idx / float(num_frames)
+        angle = 2.0 * math.pi * phase
+
+        if preserve_alpha:
+            # Gentle vertical float/sway keeping alpha and clear bottom waist intact
+            frame = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            dy = int(round(5.0 * math.sin(angle)))
+            dx = int(round(2.0 * math.sin(angle * 2.0))) if effect == "sway" else 0
+            frame.paste(base, (dx, dy), base)
+            overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(overlay)
+            for i, (ax, ay) in enumerate(pendant_anchors):
+                twinkle = 0.5 + 0.5 * math.sin(2.0 * math.pi * (phase * (1 + (i % 2)) + i * 0.17))
+                if twinkle > 0.25:
+                    star_r = 4.0 + 7.0 * (twinkle ** 1.5)
+                    star_a = int(225 * (twinkle ** 1.6))
+                    _draw_four_point_star(draw, ax + dx, ay + dy, star_r, (255, 240, 175, star_a))
+            frame = Image.alpha_composite(frame, overlay)
+            frames.append(frame)
+            continue
+
+        frame = _render_breathing_frame(base, phase, max_zoom=0.014 if effect != "zoom" else 0.024).convert("RGBA")
+        if effect == "zoom":
+            frames.append(frame.convert("RGB"))
+            continue
+
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        if effect in ("sparkle", "firefly"):
+            # Rising warm golden fireflies / lantern embers
+            for p in drifters:
+                py = (p["y"] - p["v_cycles"] * h * phase) % h
+                px = p["x"] + p["sway_amp"] * math.sin(2.0 * math.pi * (phase * p["sway_freq"] + p["offset"]))
+                pulse = 0.45 + 0.55 * math.sin(2.0 * math.pi * (phase * 2.0 + p["offset"]))
+                a_core = int(p["alpha"] * pulse)
+                a_halo = int(a_core * 0.35)
+                r = p["r"]
+                draw.ellipse((px - r * 2.2, py - r * 2.2, px + r * 2.2, py + r * 2.2), fill=(255, 200, 95, a_halo))
+                draw.ellipse((px - r, py - r, px + r, py + r), fill=(255, 242, 185, a_core))
+
+        if effect == "snow":
+            for p in drifters:
+                py = (p["y"] + p["v_cycles"] * h * phase) % h
+                px = p["x"] + p["sway_amp"] * math.sin(2.0 * math.pi * (phase * p["sway_freq"] + p["offset"]))
+                r = p["r"]
+                draw.ellipse((px - r * 1.8, py - r * 1.8, px + r * 1.8, py + r * 1.8), fill=(255, 248, 240, int(p["alpha"] * 0.3)))
+                draw.ellipse((px - r, py - r, px + r, py + r), fill=(255, 252, 245, p["alpha"]))
+
+        if effect in ("sparkle", "snow", "sway"):
+            for sp in sparkles:
+                twinkle = 0.5 + 0.5 * math.sin(2.0 * math.pi * (phase * sp["freq"] + sp["offset"]))
+                if twinkle > 0.2:
+                    r_now = sp["r"] * (0.35 + 0.65 * (twinkle ** 1.4))
+                    a_now = int(235 * (twinkle ** 1.6))
+                    cr, cg, cb = sp["tint"]
+                    _draw_four_point_star(draw, sp["x"], sp["y"], r_now, (cr, cg, cb, a_now))
+
+        frame = Image.alpha_composite(frame, overlay).convert("RGB")
+        frames.append(frame)
+
+    return frames
+
+
+def _save_contact_sheet(frames: list[Image.Image], contact_path: Path) -> None:
+    """Save a 4-frame keyframe preview strip (0%, 25%, 50%, 75%) for visual inspection."""
+    n = len(frames)
+    indices = [0, n // 4, n // 2, (3 * n) // 4]
+    selected = [frames[min(i, n - 1)] for i in indices]
+    tw = 320
+    th = int(round(selected[0].height * (tw / selected[0].width)))
+    pad = 16
+    sheet = Image.new("RGBA", (tw * 4 + pad * 5, th + pad * 2), (24, 24, 30, 255))
+    for slot, frm in enumerate(selected):
+        thumb = frm.resize((tw, th), Image.Resampling.LANCZOS).convert("RGBA")
+        sheet.paste(thumb, (pad + slot * (tw + pad), pad), thumb)
+    contact_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.convert("RGB").save(contact_path, format="PNG", optimize=True)
+    print(f"Keyframe contact sheet saved: {contact_path}")
+
+
+def _pack_frames_to_zip(frames: list[Image.Image], target_zip: Path, max_bytes: int, preserve_alpha: bool) -> str:
+    """Write 00001.png..NNNNN.png into target_zip within max_bytes, quantizing if necessary."""
+    strategies: list[tuple[str, Optional[int]]] = (
+        [("Indexed PNG (256 colors)", 256), ("Indexed PNG (192 colors)", 192), ("Indexed PNG (128 colors)", 128)]
+        if preserve_alpha
+        else [("Lossless PNG", None), ("Indexed PNG (256 colors)", 256), ("Indexed PNG (192 colors)", 192), ("Indexed PNG (128 colors)", 128)]
+    )
+    target_zip.parent.mkdir(parents=True, exist_ok=True)
+    for label, colors in strategies:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for idx, frame in enumerate(frames, start=1):
+                img_buf = io.BytesIO()
+                if colors is not None:
+                    q_img = frame.convert("RGBA").quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
+                    q_img.save(img_buf, format="PNG", optimize=True)
+                else:
+                    frame.save(img_buf, format="PNG", optimize=True)
+                zf.writestr(f"{idx:05d}.png", img_buf.getvalue())
+        if buf.tell() <= max_bytes:
+            target_zip.write_bytes(buf.getvalue())
+            return label
+    raise ValueError(f"Cannot pack {len(frames)} PNG frames within {max_bytes:,} bytes")
+
+
+def _encode_frames_to_mp4(frames: list[Image.Image], target_mp4: Path, kind: str, fps: int) -> None:
+    ffmpeg = _require_ffmpeg()
+    _, _, _, _, target_bps, max_bps, _ = VIDEO_SPECS[kind]
+    target_mp4.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        for idx, frame in enumerate(frames, start=1):
+            frame.convert("RGB").save(tmp / f"{idx:05d}.png", format="PNG")
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-framerate",
+            str(fps),
+            "-i",
+            str(tmp / "%05d.png"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-profile:v",
+            "high",
+            "-b:v",
+            str(target_bps),
+            "-maxrate",
+            str(max_bps),
+            "-bufsize",
+            str(max_bps * 2),
+            "-movflags",
+            "+faststart",
+            "-an",
+            str(target_mp4),
+        ]
+        completed = subprocess.run(cmd, capture_output=True, text=True)
+        if completed.returncode != 0:
+            raise RuntimeError(f"ffmpeg encoding failed: {completed.stderr.strip()}")
+
+
+def animate_asset(
+    kind: str,
+    source: Path,
+    target: Path,
+    effect: str = "sparkle",
+    duration: Optional[float] = None,
+    fps: int = 24,
+    anchor: str = "center",
+    contact_sheet: Optional[Path] = None,
+    run_verify: bool = True,
+) -> int:
+    """Create a seamlessly looping dynamic MP4 or PNG sequence ZIP from a static image."""
+    ensure_distinct_paths(source, target)
+    centering = parse_anchor(anchor)
+
+    if kind in SEQUENCE_SPECS:
+        if target.suffix.lower() != ".zip":
+            raise ValueError(f"Sequence output for '{kind}' must end in .zip")
+        size, max_bytes = SEQUENCE_SPECS[kind]
+        dur = 2.5 if duration is None else duration
+        num_frames = int(round(dur * 24))
+        if not (24 <= num_frames <= 72):
+            raise ValueError(f"PNG sequence requires 24-72 frames at 24fps (1.0-3.0s); got {num_frames} frames")
+        preserve_alpha = kind == "cover-pendant-sequence"
+        src_rgba = load_fitted_rgba(source, size, centering=centering)
+        eff = "sway" if (preserve_alpha and effect == "sparkle") else effect
+        frames = _generate_seamless_frames(src_rgba, size, num_frames, effect=eff, preserve_alpha=preserve_alpha)
+        if contact_sheet:
+            _save_contact_sheet(frames, contact_sheet)
+        mode_desc = _pack_frames_to_zip(frames, target, max_bytes, preserve_alpha=preserve_alpha)
+        print(
+            f"Animated [{kind}] {target}: {size[0]}x{size[1]}, {num_frames} frames @24fps, "
+            f"{target.stat().st_size:,} bytes ({mode_desc}, effect={eff})"
+        )
+        return run_verify_command(kind, target) if run_verify else 0
+
+    if kind in VIDEO_SPECS:
+        if target.suffix.lower() != ".mp4":
+            raise ValueError(f"Video output for '{kind}' must end in .mp4")
+        size, min_dur, max_dur, default_fps, _, _, _ = VIDEO_SPECS[kind]
+        dur = (3.0 if kind != "story-video" else 4.0) if duration is None else duration
+        if not (min_dur <= dur <= max_dur):
+            raise ValueError(f"Duration for '{kind}' must be between {min_dur}s and {max_dur}s; got {dur}s")
+        if not (1 <= fps <= 30):
+            raise ValueError(f"FPS must be between 1 and 30; got {fps}")
+        num_frames = max(12, int(round(dur * fps)))
+        src_rgba = load_fitted_rgba(source, size, centering=centering)
+        frames = _generate_seamless_frames(src_rgba, size, num_frames, effect=effect, preserve_alpha=False)
+        if contact_sheet:
+            _save_contact_sheet(frames, contact_sheet)
+        _encode_frames_to_mp4(frames, target, kind=kind, fps=fps)
+        print(
+            f"Animated [{kind}] {target}: {size[0]}x{size[1]}, {dur:.2f}s @{fps}fps, "
+            f"{target.stat().st_size:,} bytes (effect={effect})"
+        )
+        return run_verify_command(kind, target) if run_verify else 0
+
+    raise ValueError(f"Unsupported animate kind: {kind}")
+
+
+def export_video_asset(
+    kind: str,
+    source: Path,
+    target: Path,
+    start: float = 0.0,
+    duration: Optional[float] = None,
+    fps: int = 24,
+    run_verify: bool = True,
+) -> int:
+    """Transcode and center-crop an external video into a compliant WeChat MP4."""
+    ensure_distinct_paths(source, target)
+    if not source.is_file():
+        raise ValueError(f"Input video not found: {source}")
+    if target.suffix.lower() != ".mp4":
+        raise ValueError("Video output must end in .mp4")
+    ffmpeg = _require_ffmpeg()
+
+    (w, h), min_dur, max_dur, _, target_bps, max_bps, _ = VIDEO_SPECS[kind]
+    dur = (3.0 if kind != "story-video" else 10.0) if duration is None else duration
+    if not (min_dur <= dur <= max_dur):
+        raise ValueError(f"Duration for '{kind}' must be between {min_dur}s and {max_dur}s; got {dur}s")
+    if not (1 <= fps <= 30):
+        raise ValueError(f"FPS must be between 1 and 30; got {fps}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps}"
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-ss",
+        f"{max(0.0, start):.3f}",
+        "-i",
+        str(source),
+        "-t",
+        f"{dur:.3f}",
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-profile:v",
+        "high",
+        "-b:v",
+        str(target_bps),
+        "-maxrate",
+        str(max_bps),
+        "-bufsize",
+        str(max_bps * 2),
+        "-movflags",
+        "+faststart",
+        "-an",
+        str(target),
+    ]
+    completed = subprocess.run(cmd, capture_output=True, text=True)
+    if completed.returncode != 0:
+        raise RuntimeError(f"ffmpeg transcoding failed: {completed.stderr.strip()}")
+    print(f"Exported [{kind}] {target}: {w}x{h}, {target.stat().st_size:,} bytes")
+    return run_verify_command(kind, target) if run_verify else 0
+
+
+def export_sequence_asset(
+    kind: str,
+    source: Path,
+    target: Path,
+    start: float = 0.0,
+    duration: float = 2.5,
+    anchor: str = "center",
+    run_verify: bool = True,
+) -> int:
+    """Package a folder of images or an external video into a compliant 24-72 frame PNG sequence ZIP."""
+    if target.suffix.lower() != ".zip":
+        raise ValueError("Sequence output must end in .zip")
+    size, max_bytes = SEQUENCE_SPECS[kind]
+    preserve_alpha = kind == "cover-pendant-sequence"
+    centering = parse_anchor(anchor)
+
+    frames: list[Image.Image] = []
+    if source.is_dir():
+        img_paths = sorted(
+            p for p in source.iterdir() if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+        )
+        if not (24 <= len(img_paths) <= 72):
+            raise ValueError(f"Directory must contain 24-72 frame images; found {len(img_paths)}")
+        for p in img_paths:
+            fitted = load_fitted_rgba(p, size, centering=centering)
+            frames.append(fitted if preserve_alpha else fitted.convert("RGB"))
+    elif source.is_file():
+        ffmpeg = _require_ffmpeg()
+        if not (1.0 <= duration <= 3.0):
+            raise ValueError(f"Duration for PNG sequence extraction must be 1.0-3.0s (24-72 frames @24fps); got {duration}s")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-ss",
+                f"{max(0.0, start):.3f}",
+                "-i",
+                str(source),
+                "-t",
+                f"{duration:.3f}",
+                "-vf",
+                "fps=24",
+                str(tmp / "%05d.png"),
+            ]
+            completed = subprocess.run(cmd, capture_output=True, text=True)
+            if completed.returncode != 0:
+                raise RuntimeError(f"ffmpeg frame extraction failed: {completed.stderr.strip()}")
+            extracted = sorted(tmp.glob("*.png"))[:72]
+            if len(extracted) < 24:
+                raise ValueError(f"Extracted only {len(extracted)} frames (need 24-72); check video length/start time")
+            for p in extracted:
+                fitted = load_fitted_rgba(p, size, centering=centering)
+                frames.append(fitted if preserve_alpha else fitted.convert("RGB"))
+    else:
+        raise ValueError(f"Input path does not exist: {source}")
+
+    mode_desc = _pack_frames_to_zip(frames, target, max_bytes, preserve_alpha=preserve_alpha)
+    print(f"Exported [{kind}] {target}: {size[0]}x{size[1]}, {len(frames)} frames, {target.stat().st_size:,} bytes ({mode_desc})")
+    return run_verify_command(kind, target) if run_verify else 0
+
+
 def run_verify_command(kind: str, path: Path) -> int:
     report = Report()
     if kind in STATIC_SPECS:
@@ -770,6 +1208,56 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--safe-zone", action="store_true", help="Overlay safe-zone guides on the opening page")
     show.add_argument("--font", help="Optional path to a CJK .ttf/.ttc/.otf font file")
 
+    # animate
+    anim = sub.add_parser(
+        "animate",
+        help="Generate a seamlessly looping dynamic MP4 or PNG sequence ZIP from a static cover/pendant/story",
+    )
+    anim.add_argument(
+        "kind",
+        choices=sorted([*VIDEO_KINDS, *SEQUENCE_SPECS.keys()]),
+        help="Target dynamic asset type",
+    )
+    anim.add_argument("input", type=Path, help="Source static artwork path")
+    anim.add_argument("output", type=Path, help="Destination .mp4 or .zip path")
+    anim.add_argument(
+        "--effect",
+        choices=ANIMATION_EFFECTS,
+        default="sparkle",
+        help="Seamless loop animation style (default: sparkle; pendants default to sway)",
+    )
+    anim.add_argument("--duration", type=float, help="Duration in seconds (cover/detail: 1-3s; story: <=15s)")
+    anim.add_argument("--fps", type=int, default=24, help="Frame rate for MP4 output (1-30, default: 24)")
+    anim.add_argument("--anchor", default="center", help="Crop anchor: center|top|bottom|left|right or 'x,y'")
+    anim.add_argument("--contact-sheet", type=Path, help="Optional output .png path for a 4-frame keyframe preview strip")
+    anim.add_argument("--no-verify", action="store_true", help="Skip automatic verification after generation")
+
+    # export-video
+    evid = sub.add_parser(
+        "export-video",
+        help="Transcode and crop an external AI/edited video into a compliant WeChat MP4",
+    )
+    evid.add_argument("kind", choices=sorted(VIDEO_KINDS), help="Target video specification")
+    evid.add_argument("input", type=Path, help="Source video file")
+    evid.add_argument("output", type=Path, help="Destination .mp4 path")
+    evid.add_argument("--start", type=float, default=0.0, help="Start offset in seconds (default: 0)")
+    evid.add_argument("--duration", type=float, help="Clip duration in seconds (cover/detail: 1-3s; story: <=15s)")
+    evid.add_argument("--fps", type=int, default=24, help="Output frame rate (1-30, default: 24)")
+    evid.add_argument("--no-verify", action="store_true", help="Skip automatic verification after export")
+
+    # export-sequence
+    eseq = sub.add_parser(
+        "export-sequence",
+        help="Convert a video or folder of images into a compliant 24-72 frame PNG sequence ZIP",
+    )
+    eseq.add_argument("kind", choices=sorted(SEQUENCE_SPECS.keys()), help="Target sequence specification")
+    eseq.add_argument("input", type=Path, help="Source video file OR directory containing 24-72 frame images")
+    eseq.add_argument("output", type=Path, help="Destination .zip path")
+    eseq.add_argument("--start", type=float, default=0.0, help="Start offset in seconds (video input only)")
+    eseq.add_argument("--duration", type=float, default=2.5, help="Clip duration 1.0-3.0s @24fps (video input only)")
+    eseq.add_argument("--anchor", default="center", help="Crop anchor: center|top|bottom|left|right or 'x,y'")
+    eseq.add_argument("--no-verify", action="store_true", help="Skip automatic verification after packaging")
+
     # verify
     ver = sub.add_parser("verify", help="Validate static images, PNG sequence ZIPs, or MP4 videos")
     ver.add_argument(
@@ -816,9 +1304,41 @@ def main(argv: Optional[list[str]] = None) -> int:
                 anchor=args.anchor,
                 safe_zone=args.safe_zone,
             )
+        if args.command == "animate":
+            return animate_asset(
+                kind=args.kind,
+                source=args.input,
+                target=args.output,
+                effect=args.effect,
+                duration=args.duration,
+                fps=args.fps,
+                anchor=args.anchor,
+                contact_sheet=args.contact_sheet,
+                run_verify=not args.no_verify,
+            )
+        if args.command == "export-video":
+            return export_video_asset(
+                kind=args.kind,
+                source=args.input,
+                target=args.output,
+                start=args.start,
+                duration=args.duration,
+                fps=args.fps,
+                run_verify=not args.no_verify,
+            )
+        if args.command == "export-sequence":
+            return export_sequence_asset(
+                kind=args.kind,
+                source=args.input,
+                target=args.output,
+                start=args.start,
+                duration=args.duration,
+                anchor=args.anchor,
+                run_verify=not args.no_verify,
+            )
         if args.command == "verify":
             return run_verify_command(args.kind, args.path)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0

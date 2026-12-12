@@ -1,6 +1,6 @@
 ---
 name: red-packet-cover-skill
-description: 全流程微信红包封面制作与交付专家。融合 AI 创意封面设计（36+ 画风配方与构图防遮挡提示）、多场景效果预览（拆红包页/聊天气泡/详情页展开态与安全区叠加），以及 2026 微信官方 6 大类全套规范（封面图、封面挂件、气泡背景、气泡挂件、红包详情页、封面故事，含静态/MP4/PNG序列帧）与自动化合规校验。适用于微信红包封面设计、修改、多场景模拟预览、格式导出及上传前审核自检。 Design, preview, export, and validate WeChat red packet covers end-to-end.
+description: 全流程微信红包封面制作与交付专家（静动全能）。融合 AI 创意封面设计（36+ 画风配方与构图防遮挡提示）、多场景效果预览（拆红包页/聊天气泡/详情页展开态与安全区叠加）、动态封面/透明挂件/封面故事自动合成与外部视频合规转码打包（MP4 & PNG 序列帧 ZIP），以及 2026 微信官方 6 大类全套规范与自动化合规校验。适用于静态与动态微信红包封面设计、预览、导出及上传前审核自检。 Design, animate, preview, export, and validate static & dynamic WeChat red packet covers end-to-end.
 license: MIT
 ---
 
@@ -78,7 +78,33 @@ python3 "<skill-dir>/scripts/redpacket_tool.py" verify cover-video "<动态封�
 python3 "<skill-dir>/scripts/redpacket_tool.py" verify story-video "<封面故事.mp4>"
 ```
 
-- **交付清单**：
+- ### 动态素材制作与打包（可选进阶）
+
+支持两条动态制作路线，且导出后均自动运行合规校验：
+
+1. **路线 A：纯本地无缝循环微动效（零成本，支持 `sparkle` / `snow` / `firefly` / `sway` / `zoom`）**
+   ```bash
+   # 静态封面 → 3 秒 24fps 无缝循环动态封面 MP4（960×1280，H.264，yuv420p）
+   python3 "<skill-dir>/scripts/redpacket_tool.py" animate cover-video "<原图>" "<动态封面.mp4>" --effect sparkle --duration 3.0 --contact-sheet "<关键帧预览.png>"
+
+   # 透明封面挂件 → 2.5 秒 24fps 透明 PNG 序列帧 ZIP（1053×1746，60 帧，≤20MB）
+   python3 "<skill-dir>/scripts/redpacket_tool.py" animate cover-pendant-sequence "<透明挂件.png>" "<动态挂件.zip>" --effect sway --duration 2.5
+
+   # 封面故事 → 4 秒动态封面故事 MP4（750×1250，≤1600kbit/s，≤10MB）
+   python3 "<skill-dir>/scripts/redpacket_tool.py" animate story-video "<封面故事原图>" "<动态封面故事.mp4>" --effect firefly --duration 4.0
+   ```
+2. **路线 B：外部 AI 图生视频（即梦 / 可灵 / Veo 等）→ 本地一键合规转码或拆帧打包**
+   - 若用户需要大幅度角色动画（招手、敲鼓、放飞孔明灯等），可先基于静态原图生成 3–5 秒视频，再用以下命令转成微信合规格式：
+   ```bash
+   # 外部视频 → 合规动态封面/封面故事 MP4
+   python3 "<skill-dir>/scripts/redpacket_tool.py" export-video cover-video "<原始视频.mp4>" "<合规动态封面.mp4>" --start 0 --duration 3.0
+   python3 "<skill-dir>/scripts/redpacket_tool.py" export-video story-video "<原始视频.mp4>" "<合规封面故事.mp4>" --start 0 --duration 8.0
+
+   # 外部视频或单帧图片目录 → 24-72 帧 00001.png.. 序列帧 ZIP
+   python3 "<skill-dir>/scripts/redpacket_tool.py" export-sequence cover-sequence "<原始视频或帧目录>" "<封面序列帧.zip>" --duration 2.5
+   ```
+
+**交付清单**：
   - 交付原图、合规上传文件、模拟预览看板的完整本地路径、像素尺寸与文件字节大小。
   - 若制作了**封面故事**，顺手提供 2–3 条 **≤40 字**、无广告/无诱导关注/无联系方式的合规故事描述文案，方便用户直接填入平台。
   - 对照 [审核与上传前自检清单](references/review-checklist.md) 提醒用户需要准备的权利证明（肖像/商标/版权）及平台注意事项。
@@ -100,6 +126,6 @@ python3 "<skill-dir>/scripts/redpacket_tool.py" verify story-video "<封面故�
 ## 本地依赖与环境说明
 
 - 静态导出、多场景预览与图片/序列帧校验：仅需 **Python 3.9+** 与 **Pillow**（`pip install -r <skill-dir>/scripts/requirements.txt`）。
-- MP4 视频校验：需要系统已安装 `ffprobe`（随 FFmpeg 提供）。
+- 动态 MP4 合成、外部视频转码与视频参数校验：需要系统已安装 `ffmpeg` 与 `ffprobe`。
 - 预览渲染中文文本时，脚本会自动搜索 Windows / macOS / Linux 常见中文字体；如未找到，可通过 `--font /path/to/font.ttf` 手动指定。
 - 所有本地脚本均离线运行，不上传任何用户图片或数据。
