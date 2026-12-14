@@ -1158,20 +1158,93 @@ def export_sequence_asset(
     return run_verify_command(kind, target) if run_verify else 0
 
 
+def _compute_dense_flow(gray_a, gray_b):
+    """Compute high-accuracy large-displacement dense optical flow (DIS preferred, Farneback fallback)."""
+    import cv2
+
+    if hasattr(cv2, "DISOpticalFlow_create"):
+        dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        dis.setFinestScale(1)
+        dis.setPatchSize(8)
+        dis.setPatchStride(4)
+        dis.setGradientDescentIterations(25)
+        return dis.calc(gray_a, gray_b, None)
+    return cv2.calcOpticalFlowFarneback(
+        gray_a, gray_b, None, 0.5, 5, 25, 5, 7, 1.5, cv2.OPTFLOW_FARNEBACK_GAUSSIAN
+    )
+
+
+def _precompute_pair_flows(img_a: Image.Image, img_b: Image.Image):
+    """Precompute bidirectional dense optical flow once per keyframe pair for fast multi-frame rendering."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    arr_a = np.asarray(img_a.convert("RGB"), dtype=np.uint8)
+    arr_b = np.asarray(img_b.convert("RGB"), dtype=np.uint8)
+    h, w = arr_a.shape[:2]
+    sw, sh = max(240, w // 2), max(240, h // 2)
+    gray_a = cv2.cvtColor(cv2.resize(arr_a, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+    gray_b = cv2.cvtColor(cv2.resize(arr_b, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+
+    flow_ab_s = _compute_dense_flow(gray_a, gray_b)
+    flow_ba_s = _compute_dense_flow(gray_b, gray_a)
+
+    # Smooth flow slightly to keep plush contours coherent and prevent jagged tearing
+    flow_ab_s = cv2.GaussianBlur(flow_ab_s, (9, 9), 2.5)
+    flow_ba_s = cv2.GaussianBlur(flow_ba_s, (9, 9), 2.5)
+
+    sx, sy = w / float(sw), h / float(sh)
+    flow_ab = cv2.resize(flow_ab_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    flow_ba = cv2.resize(flow_ba_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    flow_ab[..., 0] *= sx
+    flow_ab[..., 1] *= sy
+    flow_ba[..., 0] *= sx
+    flow_ba[..., 1] *= sy
+
+    # Suppress tiny noisy flow on static background pixels
+    mag_ab = np.hypot(flow_ab[..., 0], flow_ab[..., 1])
+    mag_ba = np.hypot(flow_ba[..., 0], flow_ba[..., 1])
+    flow_ab[mag_ab < 1.2] = 0.0
+    flow_ba[mag_ba < 1.2] = 0.0
+
+    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    return (arr_a, arr_b, flow_ab, flow_ba, grid_x, grid_y)
+
+
+def _warp_from_precomputed(pair_data, t: float) -> Image.Image:
+    import cv2
+
+    arr_a, arr_b, flow_ab, flow_ba, grid_x, grid_y = pair_data
+    # Approximate intermediate flow fields cleanly using forward/backward vector symmetry:
+    # A pixel moving by flow_ab from A->B is sampled at (x - t*flow_ab) from A,
+    # and at (x - (1-t)*flow_ba) from B (using opposite flow for inverse mapping).
+    map_a_x = grid_x + t * flow_ba[..., 0]
+    map_a_y = grid_y + t * flow_ba[..., 1]
+    map_b_x = grid_x + (1.0 - t) * flow_ab[..., 0]
+    map_b_y = grid_y + (1.0 - t) * flow_ab[..., 1]
+    warped_a = cv2.remap(arr_a, map_a_x, map_a_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    warped_b = cv2.remap(arr_b, map_b_x, map_b_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    blended = cv2.addWeighted(warped_a, 1.0 - t, warped_b, t, 0.0)
+    return Image.fromarray(blended, mode="RGB")
+
+
 def animate_keyframes(
     kind: str,
     sources: list[Path],
     target: Path,
     duration: Optional[float] = None,
     fps: int = 24,
-    loops: int = 2,
-    crossfade: int = 0,
+    loops: int = 1,
+    crossfade: int = 8,
+    transition: str = "flow",
     effect: str = "none",
     anchor: str = "center",
     contact_sheet: Optional[Path] = None,
     run_verify: bool = True,
 ) -> int:
-    """Assemble 2+ character action keyframes into a compliant looping MP4 or PNG sequence ZIP."""
+    """Assemble 2+ character action keyframes into a smooth looping MP4 or PNG sequence ZIP."""
     if len(sources) < 2:
         raise ValueError("animate-frames requires at least 2 keyframe images")
     for src in sources:
@@ -1210,25 +1283,47 @@ def animate_keyframes(
     if contact_sheet:
         _save_contact_sheet(loaded, contact_sheet)
 
+    # Precompute optical-flow pairs once per unique consecutive pair (fast & consistent)
+    use_flow = transition == "flow" and crossfade > 0 and not preserve_alpha
+    flow_cache: dict[tuple[int, int], object] = {}
+    if use_flow:
+        n_src = len(loaded)
+        for i in range(n_src):
+            j = (i + 1) % n_src
+            pair = _precompute_pair_flows(loaded[i], loaded[j])
+            if pair is None:
+                use_flow = False
+                break
+            flow_cache[(i, j)] = pair
+
     # Expand sequence across requested loops cleanly to exact total_frames
-    cycle = loaded * max(1, loops)
-    num_beats = len(cycle)
+    n_src = len(loaded)
+    cycle_indices = [i % n_src for i in range(n_src * max(1, loops))]
+    num_beats = len(cycle_indices)
     frames: list[Image.Image] = []
     for f_idx in range(total_frames):
         pos = (f_idx / float(total_frames)) * num_beats
         beat_idx = int(pos) % num_beats
         beat_frac = pos - int(pos)
-        base_img = cycle[beat_idx]
-        if crossfade > 0:
+        src_i = cycle_indices[beat_idx]
+        src_j = cycle_indices[(beat_idx + 1) % num_beats]
+        base_img = loaded[src_i]
+
+        if transition != "cut" and crossfade > 0 and src_i != src_j:
             frames_per_beat = total_frames / float(num_beats)
-            blend_window = min(0.45, crossfade / max(1.0, frames_per_beat))
+            blend_window = min(0.75, crossfade / max(1.0, frames_per_beat))
             if beat_frac > (1.0 - blend_window):
-                t = (beat_frac - (1.0 - blend_window)) / blend_window
-                next_img = cycle[(beat_idx + 1) % num_beats]
-                base_img = Image.blend(base_img, next_img, t)
+                linear_t = (beat_frac - (1.0 - blend_window)) / blend_window
+                # Smooth cosine ease-in-out curve
+                eased_t = 0.5 - 0.5 * math.cos(math.pi * linear_t)
+                if use_flow and (src_i, src_j) in flow_cache:
+                    base_img = _warp_from_precomputed(flow_cache[(src_i, src_j)], eased_t)
+                else:
+                    base_img = Image.blend(loaded[src_i], loaded[src_j], eased_t)
+
         frames.append(base_img.copy() if preserve_alpha else base_img.convert("RGB"))
 
-    # Optional subtle sparkle overlay on top of stop-motion frames
+    # Optional subtle sparkle overlay on top of character frames
     if effect == "sparkle" and not preserve_alpha:
         w, h = size
         rng = random.Random(2027)
@@ -1250,22 +1345,25 @@ def animate_keyframes(
             for sp in sparkles:
                 tw = 0.5 + 0.5 * math.sin(2.0 * math.pi * (phase * sp["freq"] + sp["offset"]))
                 if tw > 0.3:
-                    _draw_four_point_star(draw, sp["x"], sp["y"], sp["r"] * (0.4 + 0.6 * tw), (255, 240, 180, int(215 * (tw ** 1.6))))
+                    _draw_four_point_star(
+                        draw, sp["x"], sp["y"], sp["r"] * (0.4 + 0.6 * tw), (255, 240, 180, int(215 * (tw ** 1.6)))
+                    )
             enhanced.append(Image.alpha_composite(frm.convert("RGBA"), ov).convert("RGB"))
         frames = enhanced
 
+    actual_trans = "flow" if use_flow else ("cut" if (transition == "cut" or crossfade <= 0) else "crossfade")
     if is_seq:
         mode_desc = _pack_frames_to_zip(frames, target, max_bytes, preserve_alpha=preserve_alpha)
         print(
             f"Animated keyframes [{kind}] {target}: {len(sources)} keyframes x{loops} -> {total_frames} frames, "
-            f"{target.stat().st_size:,} bytes ({mode_desc})"
+            f"{target.stat().st_size:,} bytes ({mode_desc}, transition={actual_trans})"
         )
         return run_verify_command(kind, target) if run_verify else 0
 
     _encode_frames_to_mp4(frames, target, kind=kind, fps=out_fps)
     print(
         f"Animated keyframes [{kind}] {target}: {size[0]}x{size[1]}, {len(sources)} keyframes x{loops}, "
-        f"{dur:.2f}s @{out_fps}fps, {target.stat().st_size:,} bytes (effect={effect})"
+        f"{dur:.2f}s @{out_fps}fps, {target.stat().st_size:,} bytes (transition={actual_trans}, crossfade={crossfade}, effect={effect})"
     )
     return run_verify_command(kind, target) if run_verify else 0
 
@@ -1358,8 +1456,14 @@ def build_parser() -> argparse.ArgumentParser:
     afr.add_argument("-o", "--output", required=True, type=Path, help="Destination .mp4 or .zip path")
     afr.add_argument("--duration", type=float, help="Total duration in seconds (cover/detail: 1-3s; story: <=15s)")
     afr.add_argument("--fps", type=int, default=24, help="Output frame rate (1-30, default: 24)")
-    afr.add_argument("--loops", type=int, default=2, help="How many times to cycle the keyframes within duration (default: 2)")
-    afr.add_argument("--crossfade", type=int, default=0, help="Optional soft transition frames between beats (0=crisp stop-motion)")
+    afr.add_argument("--loops", type=int, default=1, help="How many times to cycle the keyframes within duration (default: 1)")
+    afr.add_argument("--crossfade", type=int, default=6, help="Number of smooth transition frames between beats (default: 6; 0=hard cut)")
+    afr.add_argument(
+        "--transition",
+        choices=("flow", "crossfade", "cut"),
+        default="flow",
+        help="Transition engine: flow (OpenCV optical-flow motion interpolation, auto-fallback to crossfade), crossfade, or cut",
+    )
     afr.add_argument("--effect", choices=("none", "sparkle"), default="none", help="Optional subtle ambient sparkle overlay")
     afr.add_argument("--anchor", default="center", help="Crop anchor: center|top|bottom|left|right or 'x,y'")
     afr.add_argument("--contact-sheet", type=Path, help="Optional output .png path for keyframe comparison strip")
@@ -1458,6 +1562,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 fps=args.fps,
                 loops=args.loops,
                 crossfade=args.crossfade,
+                transition=args.transition,
                 effect=args.effect,
                 anchor=args.anchor,
                 contact_sheet=args.contact_sheet,
