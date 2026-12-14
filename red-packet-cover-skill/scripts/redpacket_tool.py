@@ -1230,6 +1230,43 @@ def _warp_from_precomputed(pair_data, t: float) -> Image.Image:
     return Image.fromarray(blended, mode="RGB")
 
 
+def _apply_elastic_motion(
+    img: Image.Image,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    angle_deg: float = 0.0,
+) -> Image.Image:
+    """Apply crisp sub-pixel elastic squash-and-stretch, sway, and bounce with zero ghosting."""
+    w, h = img.size
+    # Slight base overscan (3.5%) so subtle sway/bounce never exposes border edges
+    base_scale = 1.035
+    sx = base_scale * scale_x
+    sy = base_scale * scale_y
+    rad = math.radians(-angle_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    cx, cy = w * 0.5, h * 0.55  # pivot near character torso center
+    # Inverse affine matrix mapping output (x, y) -> input (u, v)
+    inv_sx = 1.0 / sx
+    inv_sy = 1.0 / sy
+    a = cos_a * inv_sx
+    b = sin_a * inv_sx
+    d = -sin_a * inv_sy
+    e = cos_a * inv_sy
+    tx = cx - (a * (cx + dx) + b * (cy + dy))
+    ty = cy - (d * (cx + dx) + e * (cy + dy))
+
+    return img.transform(
+        (w, h),
+        Image.Transform.AFFINE,
+        (a, b, tx, d, e, ty),
+        resample=Image.Resampling.BICUBIC,
+    )
+
+
 def animate_keyframes(
     kind: str,
     sources: list[Path],
@@ -1237,14 +1274,14 @@ def animate_keyframes(
     duration: Optional[float] = None,
     fps: int = 24,
     loops: int = 1,
-    crossfade: int = 8,
-    transition: str = "flow",
+    crossfade: int = 6,
+    transition: str = "bounce",
     effect: str = "none",
     anchor: str = "center",
     contact_sheet: Optional[Path] = None,
     run_verify: bool = True,
 ) -> int:
-    """Assemble 2+ character action keyframes into a smooth looping MP4 or PNG sequence ZIP."""
+    """Assemble 2+ character action keyframes into a crisp looping MP4 or PNG sequence ZIP."""
     if len(sources) < 2:
         raise ValueError("animate-frames requires at least 2 keyframe images")
     for src in sources:
@@ -1283,7 +1320,6 @@ def animate_keyframes(
     if contact_sheet:
         _save_contact_sheet(loaded, contact_sheet)
 
-    # Precompute optical-flow pairs once per unique consecutive pair (fast & consistent)
     use_flow = transition == "flow" and crossfade > 0 and not preserve_alpha
     flow_cache: dict[tuple[int, int], object] = {}
     if use_flow:
@@ -1296,30 +1332,62 @@ def animate_keyframes(
                 break
             flow_cache[(i, j)] = pair
 
-    # Expand sequence across requested loops cleanly to exact total_frames
     n_src = len(loaded)
     cycle_indices = [i % n_src for i in range(n_src * max(1, loops))]
     num_beats = len(cycle_indices)
     frames: list[Image.Image] = []
+
     for f_idx in range(total_frames):
         pos = (f_idx / float(total_frames)) * num_beats
         beat_idx = int(pos) % num_beats
         beat_frac = pos - int(pos)
         src_i = cycle_indices[beat_idx]
         src_j = cycle_indices[(beat_idx + 1) % num_beats]
-        base_img = loaded[src_i]
 
-        if transition != "cut" and crossfade > 0 and src_i != src_j:
+        if transition == "bounce":
+            # Crisp, zero-ghosting elastic animation:
+            # Each beat enters with lively damped squash-and-stretch settle, gently sways,
+            # and finishes with a quick anticipation dip right before snapping cleanly into the next pose.
+            base_img = loaded[src_i]
+            # Damped elastic entry bounce (strongest right at beat start, settles smoothly)
+            entry_decay = math.exp(-5.5 * beat_frac)
+            entry_osc = math.sin(2.0 * math.pi * 1.4 * beat_frac) * entry_decay
+            scale_y = 1.0 + 0.022 * entry_osc
+            scale_x = 1.0 - 0.014 * entry_osc
+
+            # Subtle anticipation dip during the final 18% of the beat to motivate the next action
+            dy = -6.0 * entry_osc
+            if beat_frac > 0.82:
+                ant = (beat_frac - 0.82) / 0.18
+                ant_curve = math.sin(math.pi * 0.5 * ant)
+                scale_y -= 0.018 * ant_curve
+                scale_x += 0.012 * ant_curve
+                dy += 6.0 * ant_curve
+
+            # Alternate gentle playful tilt direction per beat
+            sway_dir = -1.0 if (beat_idx % 2 == 1) else 1.0
+            angle_deg = sway_dir * 1.3 * math.sin(math.pi * beat_frac)
+
+            # Optional 1-frame ultra-fast micro-softening at the exact boundary (0.04s, zero ghosting)
             frames_per_beat = total_frames / float(num_beats)
-            blend_window = min(0.75, crossfade / max(1.0, frames_per_beat))
-            if beat_frac > (1.0 - blend_window):
-                linear_t = (beat_frac - (1.0 - blend_window)) / blend_window
-                # Smooth cosine ease-in-out curve
-                eased_t = 0.5 - 0.5 * math.cos(math.pi * linear_t)
-                if use_flow and (src_i, src_j) in flow_cache:
-                    base_img = _warp_from_precomputed(flow_cache[(src_i, src_j)], eased_t)
-                else:
-                    base_img = Image.blend(loaded[src_i], loaded[src_j], eased_t)
+            if crossfade > 0 and beat_frac >= 1.0 - (1.0 / max(2.0, frames_per_beat)) and src_i != src_j:
+                img_a = _apply_elastic_motion(base_img, dy=dy, scale_x=scale_x, scale_y=scale_y, angle_deg=angle_deg)
+                img_b = _apply_elastic_motion(loaded[src_j], dy=3.0, scale_x=1.008, scale_y=0.992, angle_deg=0.0)
+                base_img = Image.blend(img_a, img_b, 0.35)
+            else:
+                base_img = _apply_elastic_motion(base_img, dy=dy, scale_x=scale_x, scale_y=scale_y, angle_deg=angle_deg)
+        else:
+            base_img = loaded[src_i]
+            if transition != "cut" and crossfade > 0 and src_i != src_j:
+                frames_per_beat = total_frames / float(num_beats)
+                blend_window = min(0.75, crossfade / max(1.0, frames_per_beat))
+                if beat_frac > (1.0 - blend_window):
+                    linear_t = (beat_frac - (1.0 - blend_window)) / blend_window
+                    eased_t = 0.5 - 0.5 * math.cos(math.pi * linear_t)
+                    if use_flow and (src_i, src_j) in flow_cache:
+                        base_img = _warp_from_precomputed(flow_cache[(src_i, src_j)], eased_t)
+                    else:
+                        base_img = Image.blend(loaded[src_i], loaded[src_j], eased_t)
 
         frames.append(base_img.copy() if preserve_alpha else base_img.convert("RGB"))
 
@@ -1351,7 +1419,11 @@ def animate_keyframes(
             enhanced.append(Image.alpha_composite(frm.convert("RGBA"), ov).convert("RGB"))
         frames = enhanced
 
-    actual_trans = "flow" if use_flow else ("cut" if (transition == "cut" or crossfade <= 0) else "crossfade")
+    actual_trans = (
+        "bounce"
+        if transition == "bounce"
+        else ("flow" if use_flow else ("cut" if (transition == "cut" or crossfade <= 0) else "crossfade"))
+    )
     if is_seq:
         mode_desc = _pack_frames_to_zip(frames, target, max_bytes, preserve_alpha=preserve_alpha)
         print(
@@ -1460,9 +1532,9 @@ def build_parser() -> argparse.ArgumentParser:
     afr.add_argument("--crossfade", type=int, default=6, help="Number of smooth transition frames between beats (default: 6; 0=hard cut)")
     afr.add_argument(
         "--transition",
-        choices=("flow", "crossfade", "cut"),
-        default="flow",
-        help="Transition engine: flow (OpenCV optical-flow motion interpolation, auto-fallback to crossfade), crossfade, or cut",
+        choices=("bounce", "flow", "crossfade", "cut"),
+        default="bounce",
+        help="Transition engine: bounce (zero-ghosting elastic squash/stretch & sway, default), flow, crossfade, or cut",
     )
     afr.add_argument("--effect", choices=("none", "sparkle"), default="none", help="Optional subtle ambient sparkle overlay")
     afr.add_argument("--anchor", default="center", help="Crop anchor: center|top|bottom|left|right or 'x,y'")

@@ -85,9 +85,9 @@ python3 "<skill-dir>/scripts/redpacket_tool.py" verify story-video "<封面故�
 1. **路线 A：AI 多关键帧逐帧/定格角色动画（推荐让角色真正动起来！）**
    - 以已确认的封面原图作为第 1 帧，通过图像编辑工具锁死机位与背景、生成 2–4 个连续角色动作关键帧（如挥手招财、蹦跳大笑、眨眼 Wink、摇绿芽），再用 `animate-frames` 合成丝滑定格动画 MP4 或序列帧 ZIP：
    ```bash
-   python3 "<skill-dir>/scripts/redpacket_tool.py" animate-frames cover-video "<帧1>" "<帧2>" "<帧3>" "<帧4>" -o "<角色动画封面.mp4>" --duration 3.0 --loops 1 --crossfade 6 --transition flow --effect sparkle --contact-sheet "<动作关键帧.png>"
+   python3 "<skill-dir>/scripts/redpacket_tool.py" animate-frames cover-video "<帧1>" "<帧2>" "<帧3>" "<帧4>" -o "<角色动画封面.mp4>" --duration 3.0 --loops 1 --crossfade 0 --transition bounce --effect sparkle --contact-sheet "<动作关键帧.png>"
    ```
-   > `--transition flow` 默认启用 OpenCV DIS 双向稠密光流运动插帧 + 余弦缓动（未安装 OpenCV 时自动降级为柔和 `crossfade`）。
+   > `--transition bounce`（默认）使用 24fps 弹性挤压拉伸 + 蓄力回弹 + 轻摇摆动量串联动作帧，彻底告别像素拖丝与残影；也可按需切换 `crossfade` / `flow` / `cut`。
 2. **路线 B：纯本地单图无缝循环微动效（零额外生图，支持 `sparkle` / `snow` / `firefly` / `sway` / `zoom`）**
    ```bash
    # 静态封面 → 3 秒 24fps 无缝循环动态封面 MP4（960×1280，H.264，yuv420p）
