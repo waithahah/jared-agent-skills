@@ -82,7 +82,12 @@ python3 "<skill-dir>/scripts/redpacket_tool.py" verify story-video "<封面故�
 
 支持两条动态制作路线，且导出后均自动运行合规校验：
 
-1. **路线 A：纯本地无缝循环微动效（零成本，支持 `sparkle` / `snow` / `firefly` / `sway` / `zoom`）**
+1. **路线 A：AI 多关键帧逐帧/定格角色动画（推荐让角色真正动起来！）**
+   - 以已确认的封面原图作为第 1 帧，通过图像编辑工具锁死机位与背景、生成 2–4 个连续角色动作关键帧（如挥手招财、蹦跳大笑、眨眼 Wink、摇绿芽），再用 `animate-frames` 合成丝滑定格动画 MP4 或序列帧 ZIP：
+   ```bash
+   python3 "<skill-dir>/scripts/redpacket_tool.py" animate-frames cover-video "<帧1>" "<帧2>" "<帧3>" "<帧4>" -o "<角色动画封面.mp4>" --duration 3.0 --loops 2 --effect sparkle --contact-sheet "<动作关键帧.png>"
+   ```
+2. **路线 B：纯本地单图无缝循环微动效（零额外生图，支持 `sparkle` / `snow` / `firefly` / `sway` / `zoom`）**
    ```bash
    # 静态封面 → 3 秒 24fps 无缝循环动态封面 MP4（960×1280，H.264，yuv420p）
    python3 "<skill-dir>/scripts/redpacket_tool.py" animate cover-video "<原图>" "<动态封面.mp4>" --effect sparkle --duration 3.0 --contact-sheet "<关键帧预览.png>"

@@ -185,6 +185,56 @@ class RedPacketToolTests(unittest.TestCase):
             0,
         )
 
+    def test_animate_keyframes_stop_motion(self) -> None:
+        f1 = self._create_artwork("kf1.png", size=(600, 800), color=(200, 30, 30, 255))
+        f2 = self._create_artwork("kf2.png", size=(600, 800), color=(215, 50, 40, 255))
+        f3 = self._create_artwork("kf3.png", size=(600, 800), color=(195, 25, 35, 255))
+        seq_out = self.tmp / "kf_seq.zip"
+        sheet = self.tmp / "kf_sheet.png"
+        self.assertEqual(
+            tool.main(
+                [
+                    "animate-frames",
+                    "cover-sequence",
+                    str(f1),
+                    str(f2),
+                    str(f3),
+                    "-o",
+                    str(seq_out),
+                    "--duration",
+                    "1.5",
+                    "--loops",
+                    "2",
+                    "--contact-sheet",
+                    str(sheet),
+                ]
+            ),
+            0,
+        )
+        self.assertTrue(sheet.is_file())
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            mp4_out = self.tmp / "kf_cover.mp4"
+            self.assertEqual(
+                tool.main(
+                    [
+                        "animate-frames",
+                        "cover-video",
+                        str(f1),
+                        str(f2),
+                        str(f3),
+                        "-o",
+                        str(mp4_out),
+                        "--duration",
+                        "2.0",
+                        "--loops",
+                        "2",
+                        "--effect",
+                        "sparkle",
+                    ]
+                ),
+                0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

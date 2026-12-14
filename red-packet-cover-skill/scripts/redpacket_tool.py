@@ -1158,6 +1158,118 @@ def export_sequence_asset(
     return run_verify_command(kind, target) if run_verify else 0
 
 
+def animate_keyframes(
+    kind: str,
+    sources: list[Path],
+    target: Path,
+    duration: Optional[float] = None,
+    fps: int = 24,
+    loops: int = 2,
+    crossfade: int = 0,
+    effect: str = "none",
+    anchor: str = "center",
+    contact_sheet: Optional[Path] = None,
+    run_verify: bool = True,
+) -> int:
+    """Assemble 2+ character action keyframes into a compliant looping MP4 or PNG sequence ZIP."""
+    if len(sources) < 2:
+        raise ValueError("animate-frames requires at least 2 keyframe images")
+    for src in sources:
+        ensure_distinct_paths(src, target)
+    centering = parse_anchor(anchor)
+
+    is_seq = kind in SEQUENCE_SPECS
+    is_vid = kind in VIDEO_SPECS
+    if not (is_seq or is_vid):
+        raise ValueError(f"Unsupported animate-frames kind: {kind}")
+
+    if is_seq:
+        if target.suffix.lower() != ".zip":
+            raise ValueError(f"Sequence output for '{kind}' must end in .zip")
+        size, max_bytes = SEQUENCE_SPECS[kind]
+        preserve_alpha = kind == "cover-pendant-sequence"
+        dur = 3.0 if duration is None else duration
+        total_frames = int(round(dur * 24))
+        if not (24 <= total_frames <= 72):
+            raise ValueError(f"PNG sequence requires 24-72 frames at 24fps (1.0-3.0s); got {total_frames}")
+        out_fps = 24
+    else:
+        if target.suffix.lower() != ".mp4":
+            raise ValueError(f"Video output for '{kind}' must end in .mp4")
+        size, min_dur, max_dur, _, _, _, _ = VIDEO_SPECS[kind]
+        preserve_alpha = False
+        dur = (3.0 if kind != "story-video" else 4.0) if duration is None else duration
+        if not (min_dur <= dur <= max_dur):
+            raise ValueError(f"Duration for '{kind}' must be between {min_dur}s and {max_dur}s; got {dur}s")
+        if not (1 <= fps <= 30):
+            raise ValueError(f"FPS must be between 1 and 30; got {fps}")
+        total_frames = max(12, int(round(dur * fps)))
+        out_fps = fps
+
+    loaded = [load_fitted_rgba(src, size, centering=centering) for src in sources]
+    if contact_sheet:
+        _save_contact_sheet(loaded, contact_sheet)
+
+    # Expand sequence across requested loops cleanly to exact total_frames
+    cycle = loaded * max(1, loops)
+    num_beats = len(cycle)
+    frames: list[Image.Image] = []
+    for f_idx in range(total_frames):
+        pos = (f_idx / float(total_frames)) * num_beats
+        beat_idx = int(pos) % num_beats
+        beat_frac = pos - int(pos)
+        base_img = cycle[beat_idx]
+        if crossfade > 0:
+            frames_per_beat = total_frames / float(num_beats)
+            blend_window = min(0.45, crossfade / max(1.0, frames_per_beat))
+            if beat_frac > (1.0 - blend_window):
+                t = (beat_frac - (1.0 - blend_window)) / blend_window
+                next_img = cycle[(beat_idx + 1) % num_beats]
+                base_img = Image.blend(base_img, next_img, t)
+        frames.append(base_img.copy() if preserve_alpha else base_img.convert("RGB"))
+
+    # Optional subtle sparkle overlay on top of stop-motion frames
+    if effect == "sparkle" and not preserve_alpha:
+        w, h = size
+        rng = random.Random(2027)
+        sparkles = [
+            {
+                "x": rng.uniform(0.06, 0.94) * w,
+                "y": rng.uniform(0.05, 0.72) * h,
+                "r": rng.uniform(4.5, 11.0),
+                "freq": rng.choice([1, 2]),
+                "offset": rng.uniform(0.0, 1.0),
+            }
+            for _ in range(18)
+        ]
+        enhanced: list[Image.Image] = []
+        for idx, frm in enumerate(frames):
+            phase = idx / float(total_frames)
+            ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(ov)
+            for sp in sparkles:
+                tw = 0.5 + 0.5 * math.sin(2.0 * math.pi * (phase * sp["freq"] + sp["offset"]))
+                if tw > 0.3:
+                    _draw_four_point_star(draw, sp["x"], sp["y"], sp["r"] * (0.4 + 0.6 * tw), (255, 240, 180, int(215 * (tw ** 1.6))))
+            enhanced.append(Image.alpha_composite(frm.convert("RGBA"), ov).convert("RGB"))
+        frames = enhanced
+
+    if is_seq:
+        mode_desc = _pack_frames_to_zip(frames, target, max_bytes, preserve_alpha=preserve_alpha)
+        print(
+            f"Animated keyframes [{kind}] {target}: {len(sources)} keyframes x{loops} -> {total_frames} frames, "
+            f"{target.stat().st_size:,} bytes ({mode_desc})"
+        )
+        return run_verify_command(kind, target) if run_verify else 0
+
+    _encode_frames_to_mp4(frames, target, kind=kind, fps=out_fps)
+    print(
+        f"Animated keyframes [{kind}] {target}: {size[0]}x{size[1]}, {len(sources)} keyframes x{loops}, "
+        f"{dur:.2f}s @{out_fps}fps, {target.stat().st_size:,} bytes (effect={effect})"
+    )
+    return run_verify_command(kind, target) if run_verify else 0
+
+
 def run_verify_command(kind: str, path: Path) -> int:
     report = Report()
     if kind in STATIC_SPECS:
@@ -1231,6 +1343,27 @@ def build_parser() -> argparse.ArgumentParser:
     anim.add_argument("--anchor", default="center", help="Crop anchor: center|top|bottom|left|right or 'x,y'")
     anim.add_argument("--contact-sheet", type=Path, help="Optional output .png path for a 4-frame keyframe preview strip")
     anim.add_argument("--no-verify", action="store_true", help="Skip automatic verification after generation")
+
+    # animate-frames
+    afr = sub.add_parser(
+        "animate-frames",
+        help="Assemble 2+ character action keyframes into a stop-motion/frame-by-frame compliant MP4 or PNG sequence ZIP",
+    )
+    afr.add_argument(
+        "kind",
+        choices=sorted([*VIDEO_KINDS, *SEQUENCE_SPECS.keys()]),
+        help="Target dynamic asset type",
+    )
+    afr.add_argument("inputs", nargs="+", type=Path, help="Ordered keyframe images (2 or more)")
+    afr.add_argument("-o", "--output", required=True, type=Path, help="Destination .mp4 or .zip path")
+    afr.add_argument("--duration", type=float, help="Total duration in seconds (cover/detail: 1-3s; story: <=15s)")
+    afr.add_argument("--fps", type=int, default=24, help="Output frame rate (1-30, default: 24)")
+    afr.add_argument("--loops", type=int, default=2, help="How many times to cycle the keyframes within duration (default: 2)")
+    afr.add_argument("--crossfade", type=int, default=0, help="Optional soft transition frames between beats (0=crisp stop-motion)")
+    afr.add_argument("--effect", choices=("none", "sparkle"), default="none", help="Optional subtle ambient sparkle overlay")
+    afr.add_argument("--anchor", default="center", help="Crop anchor: center|top|bottom|left|right or 'x,y'")
+    afr.add_argument("--contact-sheet", type=Path, help="Optional output .png path for keyframe comparison strip")
+    afr.add_argument("--no-verify", action="store_true", help="Skip automatic verification after generation")
 
     # export-video
     evid = sub.add_parser(
@@ -1312,6 +1445,20 @@ def main(argv: Optional[list[str]] = None) -> int:
                 effect=args.effect,
                 duration=args.duration,
                 fps=args.fps,
+                anchor=args.anchor,
+                contact_sheet=args.contact_sheet,
+                run_verify=not args.no_verify,
+            )
+        if args.command == "animate-frames":
+            return animate_keyframes(
+                kind=args.kind,
+                sources=args.inputs,
+                target=args.output,
+                duration=args.duration,
+                fps=args.fps,
+                loops=args.loops,
+                crossfade=args.crossfade,
+                effect=args.effect,
                 anchor=args.anchor,
                 contact_sheet=args.contact_sheet,
                 run_verify=not args.no_verify,
